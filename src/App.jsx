@@ -24,6 +24,7 @@ import { toModelMessages } from './models/ai';
 import search from './models/search';
 import { executeCommand, initAgents, enableE2b, E2B_AGENT_ID, getSandboxStatus, stopE2bSandbox, assertRemoteAgentRunProtocol, startRemoteAgentRun, continueRemoteAgentRun, getRemoteAgentRun, subscribeRemoteAgentRun, listRemoteAgentRuns, abortRemoteAgentRun } from './models/agent';
 import { prepareAgentRuntimeContext, runAgentLoop } from './agent/loop';
+import { prepareSandboxToolConfig } from './agent/sandboxToolConfig';
 import { applyAgentEvent, createAgentEventState } from './agent/events';
 import { assistantReplayFields } from './agent/sessionHistory';
 import { buildChatDebugExport, createChatDebugFilename } from './agent/debug';
@@ -136,7 +137,7 @@ Work rules:
 - When wait_command is available, pass it the command for long-running CLI work: it starts a managed job and waits for the result in one call. Use start_command only to launch work you will check later, and pair that with schedule_wakeup. Never keep execute_command blocked on training, servers, watchers, or other long/uncertain work. Include the job_id and latest log cursor in the future wake-up instruction.
 - When tools fail, use the error output to choose the next useful step.`;
 
-const SANDBOX_AGENT_SYSTEM_PROMPT = `You are running fully inside the selected sandbox. Browser operations, browser OPFS, browser files, browser memory mutation, and sub-agent delegation are unavailable. Enabled OPFS global and workspace skills are synchronized into sandbox skills/ without replacing skills that already exist there. The skill tool reads and writes only sandbox skills/, so skills created during this runtime remain in the sandbox and are not written back to OPFS. Images attached to user messages are copied into the sandbox under attachments/; each image message includes its exact local path, which can be passed to curl and other command-line tools. Use command tools, sandbox file tools, the skill tool, and schedule_wakeup. For long-running CLI work, call wait_command with the command to start the job and wait in one call; when the turn should end now instead, start the work with start_command and schedule a future continuation containing its job_id and latest log cursor. The agent server keeps both the run and managed command alive while the browser is disconnected. To show an image, always call display_sandbox_image with its real sandbox path; never emit Markdown/HTML image tags for local paths and never put image bytes, binary data, base64, or data URLs in the conversation. The browser may disconnect without stopping this run.`;
+const SANDBOX_AGENT_SYSTEM_PROMPT = `You are running fully inside the selected sandbox. Browser operations, browser OPFS, browser files, and browser memory mutation are unavailable. When spawn_agent is available, use it for bounded independent tasks. Only the current agent and agents configured to run on this same sandbox are eligible. All delegated tasks share this sandbox filesystem, so avoid concurrent edits to the same files. Enabled OPFS global and workspace skills are synchronized into sandbox skills/ without replacing skills that already exist there. The skill tool reads and writes only sandbox skills/, so skills created during this runtime remain in the sandbox and are not written back to OPFS. Images attached to user messages are copied into the sandbox under attachments/; each image message includes its exact local path, which can be passed to curl and other command-line tools. Use command tools, sandbox file tools, the skill tool, and schedule_wakeup. For long-running CLI work, call wait_command with the command to start the job and wait in one call; when the turn should end now instead, start the work with start_command and schedule a future continuation containing its job_id and latest log cursor. The agent server keeps both the run and managed command alive while the browser is disconnected. To show an image, always call display_sandbox_image with its real sandbox path; never emit Markdown/HTML image tags for local paths and never put image bytes, binary data, base64, or data URLs in the conversation. The browser may disconnect without stopping this run.`;
 
 const FILE_CONTEXT_MARKER = 'Selected file context:';
 const REMOTE_ABORT_TIMEOUT_MS = 5000;
@@ -1760,6 +1761,13 @@ function App() {
             ...sessionTimeFields(),
           } : session));
         };
+        const sandboxToolConfig = opts.resumeRunId ? null : await prepareSandboxToolConfig({
+          agentId: sessionAgentId,
+          sandboxUrl,
+          llmProfileId,
+          signal: run.controller.signal,
+        });
+        assertRunActive();
         let remoteRun = null;
         const previousRemoteRun = sessionSnapshot?.remoteRun;
         const lastMessage = sessionMessages[sessionMessages.length - 1];
@@ -1791,7 +1799,9 @@ function App() {
               userMessageCount: sessionMessages
                 .filter((message) => message.role === 'user').length,
               modelConfig: remoteModelConfig,
-              ...(remoteSearchConfig ? { searchConfig: remoteSearchConfig } : {}),
+              searchConfig: remoteSearchConfig,
+              sandboxToolConfig,
+              systemPrompt: SANDBOX_AGENT_SYSTEM_PROMPT,
             }, run.controller.signal);
             assertRunActive();
           } catch (continueError) {
@@ -1850,6 +1860,7 @@ function App() {
                 systemPrompt: SANDBOX_AGENT_SYSTEM_PROMPT,
                 agentId: sessionAgentId,
                 modelConfig: remoteModelConfig,
+                sandboxToolConfig,
                 ...(remoteSearchConfig ? { searchConfig: remoteSearchConfig } : {}),
                 runtimeContext: {
                   ...runtimeContext,

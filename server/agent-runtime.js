@@ -4,6 +4,13 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createLanguageModel } from '../src/models/ai.js';
 import { runAgentLoop } from '../src/agent/loop.js';
+import {
+  SPAWN_AGENT_TOOL,
+  spawnAgents,
+  MAX_SANDBOX_DELEGATES,
+  MAX_SANDBOX_TOOL_CONFIG_BYTES,
+  MAX_DELEGATE_IDENTITY_BYTES,
+} from '../src/agent/spawnAgent.js';
 import { assistantReplayFields } from '../src/agent/sessionHistory.js';
 import { buildWakeupMessage, createOrReplaceTurnWakeup, wakeupDelayToSeconds } from '../src/agent/wakeup.js';
 import {
@@ -68,6 +75,7 @@ const WAIT_TERMINAL_STATUSES = new Set(['completed', 'failed', 'stopped', 'inter
 const MAX_WAIT_SECONDS = 7 * 24 * 60 * 60;
 
 const REMOTE_TOOL_SCHEMAS = [
+  SPAWN_AGENT_TOOL,
   {
     name: 'execute_command',
     description: 'Run a SHORT foreground shell command expected to finish within 30 seconds. Use only for quick inspection or bounded operations. NEVER use for training, servers, watchers, long builds, downloads, migrations, or commands with unknown duration; use start_command instead. The browser, browser OPFS, and browser files are unavailable.',
@@ -404,6 +412,7 @@ export function createAgentRunManager({
     modelConfig: input.modelConfig,
     searchConfig: input.searchConfig || null,
     runtimeContext: input.runtimeContext || null,
+    sandboxToolConfig: input.sandboxToolConfig || null,
   });
 
   // Drive one durable run across its wake-up separated turns. When `resume`
@@ -432,8 +441,6 @@ export function createAgentRunManager({
         throwIfRunCancelled(run);
         turnNumber = 0;
       }
-      const modelConfig = input.modelConfig;
-      const searchConfig = normalizeRuntimeSearchConfig(input.searchConfig);
       let activeTurnToken = null;
       while (true) {
         if (pendingWakeup) {
@@ -457,6 +464,7 @@ export function createAgentRunManager({
 
           const override = run.wakeupOverrideMessage
             ?? (run.wakeupOverride != null ? { role: 'user', content: run.wakeupOverride } : null);
+          if (override && run.resume?.input) Object.assign(input, run.resume.input);
           run.wakeupOverride = null;
           run.wakeupOverrideMessage = null;
           run.status = 'running';
@@ -479,6 +487,10 @@ export function createAgentRunManager({
         const turnToken = {};
         activeTurnToken = turnToken;
         let scheduledWakeup = null;
+        const { modelConfig } = input;
+        const searchConfig = normalizeRuntimeSearchConfig(input.searchConfig);
+        const runtimeContext = normalizeRuntimeContext(input.runtimeContext);
+        const disabled = new Set(input.sandboxToolConfig?.disabledTools || []);
         const languageModel = await createModel(modelConfig);
         throwIfRunCancelled(run);
         const coalescer = createDeltaCoalescer(run, turnNumber);
@@ -493,6 +505,54 @@ export function createAgentRunManager({
         const onAbort = () => rejectAbort(turnSignal.reason instanceof Error ? turnSignal.reason : createRunAbortError());
         turnSignal.addEventListener('abort', onAbort, { once: true });
         if (turnSignal.aborted) onAbort();
+        const childSchemas = getRuntimeToolSchemas({ disabled, searchConfig, delegated: true });
+        const agents = input.sandboxToolConfig?.delegates || [];
+        const currentAgentId = input.agentId || null;
+        // Older snapshots have no roster; the current agent can still delegate to itself.
+        const roster = currentAgentId && !agents.some((agent) => agent.id === currentAgentId)
+          ? [...agents, { id: currentAgentId, name: runtimeContext.activeAgent?.name || currentAgentId }]
+          : agents;
+        const childDispatch = (name, args, context) => {
+          if (!childSchemas.some((schema) => schema.name === name)) {
+            throw new Error(`Tool not available: ${name}`);
+          }
+          return dispatchTool(name, args, { ...context, searchConfig });
+        };
+        const spawn = (args, context) => spawnAgents(args, context, {
+          agents: roster,
+          async runAgent(agent, options) {
+            options.signal?.throwIfAborted();
+            const childModel = agent.modelConfig || modelConfig;
+            const childLanguageModel = agent.modelConfig ? await createModel(childModel) : languageModel;
+            options.signal?.throwIfAborted();
+            return runAgent({
+              ...options,
+              languageModel: childLanguageModel,
+              provider: childModel.provider,
+              model: childModel.model,
+              contextWindow: childModel.contextWindow || undefined,
+              runtimeMode: 'sandbox',
+              runtimeContext: {
+                ...runtimeContext,
+                workspaceDirName: agent.id,
+                activeAgent: { id: agent.id, name: agent.name },
+                agentIdentity: agent.id === currentAgentId ? runtimeContext.agentIdentity : agent.agentIdentity,
+                memorySnapshot: { memory: null, user: null },
+              },
+              toolSchemas: childSchemas,
+              dispatchTool: childDispatch,
+            });
+          },
+        });
+        const toolSchemas = getRuntimeToolSchemas({ disabled, searchConfig, agentId: currentAgentId });
+        const dispatchTurnTool = (name, args, context) => {
+          if (!toolSchemas.some((schema) => schema.name === name)) {
+            throw new Error(`Tool not available: ${name}`);
+          }
+          return name === SPAWN_AGENT_TOOL.name
+            ? spawn(args, context)
+            : dispatchTool(name, args, { ...context, searchConfig });
+        };
         try {
           result = await Promise.race([
             aborted,
@@ -506,11 +566,9 @@ export function createAgentRunManager({
               maxRounds: input.maxRounds,
               signal: run.controller.signal,
               languageModel,
-              runtimeContext: normalizeRuntimeContext(input.runtimeContext),
-              toolSchemas: searchConfig
-                ? REMOTE_TOOL_SCHEMAS
-                : REMOTE_TOOL_SCHEMAS.filter((tool) => tool.name !== 'web_search'),
-              dispatchTool: (name, input, context) => dispatchTool(name, input, { ...context, searchConfig }),
+              runtimeContext,
+              toolSchemas,
+              dispatchTool: dispatchTurnTool,
               scheduleWakeup: async ({ delaySeconds, prompt }) => {
                 if (activeTurnToken !== turnToken) throw createRunAbortError();
                 throwIfRunCancelled(run);
@@ -1457,14 +1515,50 @@ async function readSandboxText(readFile, path) {
   }
 }
 
+function getRuntimeToolSchemas({ disabled, searchConfig, agentId, delegated = false }) {
+  return REMOTE_TOOL_SCHEMAS.filter(({ name }) => (
+    !disabled.has(name)
+    && (name !== 'web_search' || searchConfig)
+    && (name !== 'spawn_agent' || (agentId && !delegated))
+    && (name !== 'schedule_wakeup' || !delegated)
+  ));
+}
+
+function validateSandboxToolConfig(config, invalid) {
+  if (config == null) return;
+  if (!Array.isArray(config.disabledTools) || config.disabledTools.length > 128
+      || !config.disabledTools.every((name) => typeof name === 'string' && name.length <= 128)
+      || !Array.isArray(config.delegates) || config.delegates.length > MAX_SANDBOX_DELEGATES
+      || Buffer.byteLength(JSON.stringify(config)) > MAX_SANDBOX_TOOL_CONFIG_BYTES) {
+    invalid('Invalid or oversized sandbox tool configuration.');
+  }
+  const ids = new Set();
+  for (const agent of config.delegates) {
+    if (typeof agent?.id !== 'string' || !agent.id || agent.id.length > 128 || ids.has(agent.id)
+        || typeof agent.name !== 'string' || !agent.name || agent.name.length > 256
+        || (agent.agentIdentity != null && (typeof agent.agentIdentity !== 'string'
+          || Buffer.byteLength(agent.agentIdentity) > MAX_DELEGATE_IDENTITY_BYTES))
+        || (agent.modelConfig != null && !isCompleteModelConfig(agent.modelConfig))) {
+      invalid('Invalid sandbox delegate configuration.');
+    }
+    ids.add(agent.id);
+  }
+}
+
+function isCompleteModelConfig(model) {
+  return ['provider', 'model', 'apiKey'].every((key) => typeof model?.[key] === 'string' && model[key]);
+}
+
+function invalidRunInput(message) {
+  const error = new Error(message);
+  error.statusCode = 400;
+  throw error;
+}
+
 function validateRunInput(input) {
   // Validation failures map to the HTTP-shaped 400 the previous REST route
   // returned; the WebSocket reply layer forwards numeric codes verbatim.
-  const invalid = (message) => {
-    const error = new Error(message);
-    error.statusCode = 400;
-    throw error;
-  };
+  const invalid = invalidRunInput;
   if (!input || typeof input !== 'object') invalid('Run body must be an object.');
   if (!input.sessionId) invalid('sessionId is required.');
   if (input.runId !== undefined && !/^run-[A-Za-z0-9-]{6,128}$/.test(String(input.runId))) {
@@ -1487,24 +1581,23 @@ function validateRunInput(input) {
   if (totalMessageBytes > MAX_MESSAGES_CONTENT_BYTES) {
     invalid(`Message content exceeds ${MAX_MESSAGES_CONTENT_BYTES} bytes in total.`);
   }
-  const model = input.modelConfig;
-  if (!model?.provider || !model?.model || !model?.apiKey) invalid('A complete modelConfig is required.');
+  if (!isCompleteModelConfig(input.modelConfig)) invalid('A complete modelConfig is required.');
+  validateSandboxToolConfig(input.sandboxToolConfig, invalid);
   validateRuntimeFiles(input.runtimeContext?.sandboxFiles);
 }
 
-/** Apply a continuation's optional model/search overrides onto a run input. */
+/** Apply the browser's refreshed execution settings without changing history. */
 function applyContinueOverrides(input, continuation) {
-  if (continuation.modelConfig !== undefined) {
-    const model = continuation.modelConfig;
-    if (!model?.provider || !model?.model || !model?.apiKey) {
-      const error = new Error('A complete modelConfig is required.');
-      error.statusCode = 400;
-      throw error;
-    }
-    input.modelConfig = model;
+  if (continuation.modelConfig !== undefined && !isCompleteModelConfig(continuation.modelConfig)) {
+    invalidRunInput('A complete modelConfig is required.');
   }
-  if (Object.prototype.hasOwnProperty.call(continuation, 'searchConfig')) {
-    input.searchConfig = continuation.searchConfig ?? null;
+  validateSandboxToolConfig(continuation.sandboxToolConfig, invalidRunInput);
+  if (continuation.systemPrompt !== undefined && (typeof continuation.systemPrompt !== 'string'
+      || Buffer.byteLength(continuation.systemPrompt) > MAX_RUNTIME_FILE_BYTES)) {
+    invalidRunInput('Invalid continuation system prompt.');
+  }
+  for (const key of ['modelConfig', 'searchConfig', 'sandboxToolConfig', 'systemPrompt']) {
+    if (Object.prototype.hasOwnProperty.call(continuation, key)) input[key] = continuation[key];
   }
 }
 

@@ -8,7 +8,7 @@
  * net socket, so it works on any Node version without a WebSocket global.
  *
  * Usage:
- *   AGENT_PORT=3099 MIN_AGENT_RUN_PROTOCOL=4 node server/ws-healthcheck.js
+ *   AGENT_PORT=3099 MIN_AGENT_RUN_PROTOCOL=5 node server/ws-healthcheck.js
  *   node server/ws-healthcheck.js 3099
  *
  * Process managers return before the server binds its port, so connection
@@ -22,7 +22,7 @@ import { createConnection } from 'node:net';
 import { encodeMaskedWsFrame, parseWsFrames, WS_OPCODE } from './ws-frames.js';
 
 const port = Number(process.argv[2]) || Number(process.env.AGENT_PORT) || 3099;
-const requiredProtocol = Number(process.env.MIN_AGENT_RUN_PROTOCOL) || 4;
+const requiredProtocol = Number(process.env.MIN_AGENT_RUN_PROTOCOL) || 5;
 const HELLO_ID = 'healthcheck';
 const TIMEOUT_MS = Number(process.env.WS_HEALTHCHECK_TIMEOUT_MS) || 10_000;
 const RETRY_DELAY_MS = 250;

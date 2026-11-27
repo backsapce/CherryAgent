@@ -451,7 +451,7 @@ const agentWsServer = createAgentWsServer({
     backgroundAgentRuns: true,
     // Protocol 4 moves run traffic onto the WebSocket protocol (subscribe
     // pushes, incremental continue) and coalesces streaming deltas.
-    agentRunProtocol: 4,
+    agentRunProtocol: 5,
     backgroundCommands: true,
     backgroundCommandProtocol: 1,
     wsProtocol: 1,

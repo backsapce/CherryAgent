@@ -188,7 +188,7 @@ test('agent server speaks the full WebSocket protocol', { timeout: 60_000 }, asy
   await socket.connect();
   assert.equal(socket.welcome.authenticated, false);
   assert.equal(socket.welcome.needsAuth, true);
-  assert.ok(socket.welcome.capabilities.agentRunProtocol >= 4);
+  assert.ok(socket.welcome.capabilities.agentRunProtocol >= 5);
   assert.ok(socket.welcome.capabilities.wsProtocol >= 1);
 
   // Unauthenticated requests are refused.

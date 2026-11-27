@@ -20,7 +20,8 @@ const E2B_AGENT_ID = '__e2b__';
 // (subscribe pushes, incremental continue) and coalesces streaming deltas.
 // Older runtimes can accept a run and then leave the browser polling an
 // endpoint that no longer exists.
-const REQUIRED_AGENT_RUN_PROTOCOL = 4;
+// Protocol 5 adds sandbox delegation and per-turn tool configuration.
+const REQUIRED_AGENT_RUN_PROTOCOL = 5;
 
 const AGENT_RUN_REQUEST_TIMEOUT_MS = 15_000;
 const AGENT_RUN_POST_MAX_TIMEOUT_MS = 150_000;
@@ -317,9 +318,10 @@ export async function startRemoteAgentRun(url, input, signalOrOptions) {
  * conversation. Rejects with HISTORY_DIVERGED when the server's copy no
  * longer matches; callers fall back to a full startRemoteAgentRun.
  */
-export function continueRemoteAgentRun(url, payload, signalOrOptions) {
+export async function continueRemoteAgentRun(url, payload, signalOrOptions) {
   assertRemoteAgentRuntime(url);
   const controls = requestControls(signalOrOptions, AGENT_RUN_REQUEST_TIMEOUT_MS);
+  await assertRemoteAgentRunProtocol(url);
   return connFor(url).request('run.continue', payload, controls);
 }
 

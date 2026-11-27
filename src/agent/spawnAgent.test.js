@@ -7,6 +7,8 @@ import llm from '../models/llm.js';
 import { getEnabledToolSchemas, registry } from './tools.js';
 import { runAgentLoop } from './loop.js';
 import { compactToolResultForModel } from './toolObservation.js';
+import { prepareSandboxToolConfig } from './sandboxToolConfig.js';
+import { REMOTE_TOOL_SCHEMAS } from '../../server/agent-runtime.js';
 
 const TEST_USAGE = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -20,6 +22,7 @@ let rootDir;
 
 const originalGetLanguageModel = llm.getLanguageModel;
 const originalGetActiveConfig = llm.getActiveConfig;
+const originalGetRuntimeConfig = llm.getRuntimeConfig;
 
 beforeEach(async () => {
   rootDir = new TestDirectoryHandle();
@@ -37,6 +40,7 @@ beforeEach(async () => {
 afterEach(() => {
   llm.getLanguageModel = originalGetLanguageModel;
   llm.getActiveConfig = originalGetActiveConfig;
+  llm.getRuntimeConfig = originalGetRuntimeConfig;
 });
 
 test('spawn_agent is hidden from delegated runs (depth gating)', () => {
@@ -45,6 +49,49 @@ test('spawn_agent is hidden from delegated runs (depth gating)', () => {
 
   const depthOne = getEnabledToolSchemas({ agentId: 'agent-a', llmProfileId: PARENT_PROFILE, subAgentDepth: 1 });
   assert.ok(!depthOne.some((tool) => tool.name === 'spawn_agent'));
+});
+
+test('runtime tool catalogs match except browser-only storage tools', () => {
+  const browser = registry.getSchemas();
+  const sandbox = new Map(REMOTE_TOOL_SCHEMAS.map((tool) => [tool.name, tool]));
+  assert.deepEqual(browser.filter(({ name }) => !sandbox.has(name)).map(({ name }) => name).sort(), [
+    'display_browser_image', 'list_browser_files', 'memory', 'read_browser_file', 'write_browser_file',
+  ]);
+  for (const [name, schema] of sandbox) {
+    const other = browser.find((tool) => tool.name === name);
+    assert.deepEqual(other?.parameters, schema.parameters, name);
+  }
+});
+
+test('sandbox roster sends profiles only for the current agent and same sandbox delegates', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { href: 'https://app.example/' } } });
+  try {
+    await config.set('agentsList', [
+      { id: 'agent-current', name: 'Current' },
+      { id: 'agent-same', name: 'Same', runtimeMode: 'sandbox', sandboxUrl: 'https://sandbox.example/agent', llmProfileId: CHILD_PROFILE },
+      { id: 'agent-other', name: 'Other', runtimeMode: 'sandbox', sandboxUrl: 'https://elsewhere.example', llmProfileId: 'private-other' },
+      { id: 'agent-browser', name: 'Browser', runtimeMode: 'browser', sandboxUrl: 'https://sandbox.example', llmProfileId: 'private-browser' },
+    ]);
+    llm.getActiveConfig = () => ({ configured: true });
+    const requestedProfiles = [];
+    llm.getRuntimeConfig = (profile) => {
+      requestedProfiles.push(profile);
+      return { provider: 'openai', model: 'custom-child', apiKey: 'child-key' };
+    };
+    const options = {
+      agentId: 'agent-current', sandboxUrl: 'https://sandbox.example', llmProfileId: PARENT_PROFILE,
+    };
+    const enabled = await prepareSandboxToolConfig(options);
+    assert.deepEqual(enabled.delegates.map(({ id }) => id), ['agent-current', 'agent-same']);
+    assert.deepEqual(requestedProfiles, [CHILD_PROFILE]);
+    await config.set('tools.disabled', ['spawn_agent']);
+    assert.deepEqual(await prepareSandboxToolConfig(options), { delegates: [], disabledTools: ['spawn_agent'] });
+    assert.deepEqual(requestedProfiles, [CHILD_PROFILE]);
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else delete globalThis.window;
+  }
 });
 
 test('spawn_agent results keep a larger model-context budget than regular tools', () => {

@@ -169,7 +169,12 @@ export async function runAgentLoop(opts) {
       : undefined,
     loopControl,
     recordSubAgentUsage: (usage) => {
-      subAgentUsage = addUsage(subAgentUsage, usage);
+      if (!usage) return;
+      subAgentUsage = addUsage(subAgentUsage, {
+        prompt_tokens: usage.turn_prompt_tokens ?? usage.prompt_tokens,
+        completion_tokens: usage.turn_completion_tokens ?? usage.completion_tokens,
+        total_tokens: usage.turn_total_tokens ?? usage.total_tokens,
+      });
     },
     toolLoopGuard: createToolLoopGuard(),
     dispatchTool: opts.dispatchTool || ((name, input, context) => registry.dispatch(name, input, context)),
@@ -795,14 +800,17 @@ async function* modelStreamWithTimeout(stream, timeout, signal) {
   let lastChunkAt = null;
   let completed = false;
   let cancellationReason = null;
+  const pendingDelegations = new Set();
 
   try {
     while (true) {
       if (stepStartedAt == null) stepStartedAt = Date.now();
       const deadlines = [
         modelDeadline('total', totalStartedAt, limits.totalMs),
-        modelDeadline('step', stepStartedAt, limits.stepMs),
-        modelDeadline('chunk', lastChunkAt, limits.chunkMs),
+        // Each child has its own model deadlines. Waiting for a batch of
+        // children is tool execution, not a stalled parent model response.
+        !pendingDelegations.size && modelDeadline('step', stepStartedAt, limits.stepMs),
+        !pendingDelegations.size && modelDeadline('chunk', lastChunkAt, limits.chunkMs),
       ].filter(Boolean);
       const nearest = deadlines.sort((left, right) => left.at - right.at)[0] || null;
 
@@ -820,7 +828,15 @@ async function* modelStreamWithTimeout(stream, timeout, signal) {
       }
 
       yield next.value;
-      if (next.value?.type === 'finish-step') {
+      const part = next.value;
+      if (part?.toolName === 'spawn_agent') {
+        if (part.type === 'tool-call') pendingDelegations.add(part.toolCallId);
+        if ((part.type === 'tool-result' || part.type === 'tool-error')
+            && pendingDelegations.delete(part.toolCallId) && !pendingDelegations.size) {
+          stepStartedAt = Date.now();
+        }
+      }
+      if (part?.type === 'finish-step') {
         // AI SDK starts a fresh per-step timeout for the next model request and
         // clears its inter-chunk timer while tools/stop conditions are handled.
         stepStartedAt = null;

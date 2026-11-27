@@ -63,7 +63,8 @@ import {
 } from '../vfs/opfs.js';
 import config from '../config/config.js';
 import llm from '../models/llm.js';
-import { getAgent, listAgents } from '../agents/agents.js';
+import { listAgents } from '../agents/agents.js';
+import { SPAWN_AGENT_TOOL, spawnAgents } from './spawnAgent.js';
 
 const ABSOLUTE_IMAGE_MAX_SOURCE_BYTES = 25 * 1024 * 1024;
 const TOOL_RESULT_MAX_CHARS = 80_000;
@@ -935,75 +936,20 @@ registry.register({
 });
 
 registry.register({
-  name: 'spawn_agent',
+  name: SPAWN_AGENT_TOOL.name,
   category: 'agents',
-  schema: {
-    description:
-      'Run one or more focused tasks through existing agent workspaces and return one result per task; a failed task never cancels or hides its siblings. Tasks assigned to the same agent run sequentially to protect that workspace, while different agent workspaces run in parallel. If no agent_id or agent_name is provided, run as the current/default agent. A delegated agent uses its own configured model profile when it has one, otherwise the caller profile. This tool cannot create new agents. For multiple related tasks, send them in one call with shared_context so requests share the same prompt prefix for better provider cache hits.',
-    parameters: {
-      type: 'object',
-      properties: {
-        task: {
-          type: 'string',
-          description: 'The complete task for one delegated agent run. Use either task or tasks.',
-        },
-        tasks: {
-          type: 'array',
-          description: 'Multiple independent tasks to run through agent workspaces. Use this instead of repeated spawn_agent calls when tasks share context.',
-          items: {
-            type: 'object',
-            properties: {
-              task: {
-                type: 'string',
-                description: 'The complete task for this delegated agent run.',
-              },
-              agent_id: {
-                type: 'string',
-                description: 'Optional existing agent ID to run this task as.',
-              },
-              agent_name: {
-                type: 'string',
-                description: 'Optional existing agent display name to run this task as when agent_id is not provided.',
-              },
-            },
-            required: ['task'],
-            additionalProperties: false,
-          },
-          minItems: 1,
-          maxItems: 4,
-        },
-        shared_context: {
-          type: 'string',
-          description: 'Optional context prepended identically to every task. Put common repo notes, constraints, and file paths here to improve prompt-cache hits.',
-        },
-        agent_id: {
-          type: 'string',
-          description: 'Optional existing agent ID to run as. If omitted with agent_name, the current/default agent is used.',
-        },
-        agent_name: {
-          type: 'string',
-          description: 'Optional existing agent display name to run as when agent_id is not provided.',
-        },
-        max_rounds: {
-          type: 'integer',
-          minimum: 1,
-          maximum: 6,
-          description: 'Maximum tool-use rounds for the delegated agent run. Defaults to 4.',
-        },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
+  schema: SPAWN_AGENT_TOOL,
   checkAvailable: (ctx) => !!ctx?.agentId && !!ctx?.llmProfileId && (ctx?.subAgentDepth || 0) < 1,
-  async handler({ task, tasks, shared_context: sharedContext = '', agent_id: agentId, agent_name: agentName, max_rounds: maxRounds = 4 }, ctx) {
-    const requestedTasks = normalizeSpawnTasks({ task, tasks, agentId, agentName });
-    if (requestedTasks.length === 0) {
-      return 'Error running delegated agent task: provide task or tasks.';
-    }
-    const boundedRounds = Math.min(Math.max(Number(maxRounds) || 4, 1), 6);
-    const results = await runSpawnedAgents(requestedTasks, sharedContext, boundedRounds, ctx);
-    return results.join('\n\n---\n\n');
+  async handler(input, ctx) {
+    const { runAgentLoop } = await import('./loop.js');
+    return spawnAgents(input, ctx, {
+      agents: await listAgents(),
+      runAgent: (agent, options) => runAgentLoop({
+        ...options,
+        ...resolveSpawnProfile(agent, ctx),
+        agentUrl: ctx.agentUrl || null,
+      }),
+    });
   },
 });
 
@@ -1038,149 +984,6 @@ function formatMemoryEntries(entries) {
     .join('\n');
 }
 
-const SUB_AGENT_SYSTEM_PROMPT = `You are a delegated CherryAgent agent run.
-
-Work on the assigned task independently and return a concise final report with:
-- What you did or found
-- Files you changed, if any
-- Any blockers, risks, or follow-up needed
-
-Filesystem model:
-- Browser OPFS is the durable agent storage backend, but browser file tools can only access workspace/<active-agent>/files/.
-- Browser file tools cannot access OPFS root, other agents, AGENTS.md, memory, or skills by path.
-- The skill tool merges OPFS global skills, active OPFS workspace skills, then selected agent skills. Browser-runtime writes always go to the active OPFS workspace skills directory.
-- The sandbox filesystem is the selected agent runtime workdir and remains separate from browser OPFS outside the skill catalog.
-- Use browser file tools for persistent files under workspace/<active-agent>/files/ and sandbox file tools for command-runtime files.
-
-Do not answer with a promise like "I will inspect/read/create/run". If the next step needs a tool, call the tool in the same response.
-
-Use the selected workspace and memory. Use tools when they materially help. For CLI work, follow the command selection rules in the base runtime prompt, including start_command for long or uncertain work. Do not ask the user questions; if something is ambiguous, make a conservative assumption and state it.`;
-
-function normalizeSpawnTasks({ task, tasks, agentId, agentName }) {
-  if (Array.isArray(tasks) && tasks.length > 0) {
-    return tasks
-      .slice(0, 4)
-      .filter((item) => item?.task?.trim())
-      .map((item) => ({
-        task: item.task.trim(),
-        agentId: item.agent_id || null,
-        agentName: item.agent_name?.trim() || null,
-      }));
-  }
-  if (!task?.trim()) return [];
-  return [{
-    task: task.trim(),
-    agentId: agentId || null,
-    agentName: agentName?.trim() || null,
-  }];
-}
-
-async function runSpawnedAgents(requestedTasks, sharedContext, maxRounds, ctx) {
-  const entries = await Promise.all(requestedTasks.map(async (item, index) => {
-    try {
-      return { index, item, agent: await resolveSpawnAgent(item, ctx) };
-    } catch (err) {
-      return { index, item, error: err };
-    }
-  }));
-
-  const results = new Array(entries.length);
-  const groups = new Map();
-  for (const entry of entries) {
-    if (entry.error) {
-      results[entry.index] = spawnFailureResult(entry.item, ctx, entry.error);
-      continue;
-    }
-    const group = groups.get(entry.agent.id) || [];
-    group.push(entry);
-    groups.set(entry.agent.id, group);
-  }
-
-  // Tasks sharing one agent workspace run sequentially so their file and
-  // memory writes cannot race; distinct workspaces stay parallel.
-  await Promise.allSettled(Array.from(groups.values()).map(async (group) => {
-    for (const entry of group) {
-      if (ctx.signal?.aborted) {
-        results[entry.index] = spawnFailureResult(entry.item, ctx, new DOMException('Aborted', 'AbortError'));
-        continue;
-      }
-      try {
-        results[entry.index] = await runSpawnedAgent(entry, entries.length, sharedContext, maxRounds, ctx);
-      } catch (err) {
-        results[entry.index] = spawnFailureResult(entry.item, ctx, err);
-      }
-    }
-  }));
-
-  return results.map((result, index) => (
-    result || spawnFailureResult(entries[index].item, ctx, new Error('Delegated agent run did not complete.'))
-  ));
-}
-
-async function resolveSpawnAgent(item, ctx) {
-  if (item.agentId) {
-    const agent = await getAgent(item.agentId);
-    if (!agent) throw new Error(`Agent not found: ${item.agentId}`);
-    return agent;
-  }
-  if (item.agentName) {
-    const agents = await listAgents();
-    const matches = agents.filter((agent) => agent.name === item.agentName);
-    if (matches.length === 0) throw new Error(`Agent not found: ${item.agentName}`);
-    if (matches.length > 1) {
-      throw new Error(
-        `Multiple agents are named "${item.agentName}" (${matches.map((agent) => agent.id).join(', ')}). Pass agent_id to select one.`
-      );
-    }
-    return matches[0];
-  }
-  const agent = await getAgent(ctx.agentId);
-  if (!agent) throw new Error(`Current agent not found: ${ctx.agentId}`);
-  return agent;
-}
-
-function spawnTaskLabel(item, ctx) {
-  if (item.agentId) return item.agentId;
-  if (item.agentName) return item.agentName;
-  return ctx?.agentName || 'the current agent';
-}
-
-function spawnFailureResult(item, ctx, err) {
-  return `Delegated agent task for ${spawnTaskLabel(item, ctx)} failed: ${err?.message || String(err)}`;
-}
-
-async function runSpawnedAgent(entry, total, sharedContext, maxRounds, ctx) {
-  const { runAgentLoop } = await import('./loop.js');
-  const subAgent = entry.agent;
-  const profile = resolveSpawnProfile(subAgent, ctx);
-  const messages = buildSubAgentMessages(sharedContext, entry.item.task, entry.index, total);
-
-  const result = await runAgentLoop({
-    messages,
-    systemPrompt: SUB_AGENT_SYSTEM_PROMPT,
-    agentUrl: ctx.agentUrl || null,
-    agentId: subAgent.id,
-    llmProfileId: profile.llmProfileId,
-    provider: profile.provider,
-    model: profile.model,
-    contextWindow: profile.contextWindow,
-    signal: ctx.signal,
-    maxRounds,
-    subAgentDepth: (ctx.subAgentDepth || 0) + 1,
-    onEvent: createSpawnProgressReporter(subAgent, ctx),
-    // Delegate approval to the same interactive channel the parent uses.
-    onPermissionRequest: ctx.onPermissionRequest,
-  });
-
-  ctx.recordSubAgentUsage?.(result.usage);
-
-  const toolSummary = result.toolCalls?.length
-    ? `\n\nAgent tool calls:\n${result.toolCalls.map((tc) => `- ${tc.name}: ${tc.status}`).join('\n')}`
-    : '';
-
-  return `Agent ${subAgent.name} (${subAgent.id}) completed.\n\n${result.content || '(no final content)'}${toolSummary}`;
-}
-
 /**
  * A delegated agent keeps its own configured model profile when it has a
  * usable one; otherwise it inherits the caller's frozen profile.
@@ -1202,37 +1005,4 @@ function resolveSpawnProfile(subAgent, ctx) {
     model: profile.model || ctx.model,
     contextWindow: profile.contextWindow || ctx.contextWindow,
   };
-}
-
-function createSpawnProgressReporter(subAgent, ctx) {
-  if (typeof ctx.onToolUpdate !== 'function') return undefined;
-  return (event) => {
-    let line = null;
-    if (event.type === 'tool-call') {
-      line = `[${subAgent.name}] tool ${event.toolName}${event.summary ? ` (${event.summary})` : ''}`;
-    } else if (event.type === 'run-finish') {
-      line = `[${subAgent.name}] finished (${event.modelCallCount || 1} model calls)`;
-    } else if (event.type === 'run-error') {
-      line = `[${subAgent.name}] error: ${event.error?.message || 'unknown error'}`;
-    }
-    if (line) ctx.onToolUpdate({ stdout: `${line}\n` });
-  };
-}
-
-function buildSubAgentMessages(sharedContext, task, index, total) {
-  const messages = [];
-  const trimmedContext = sharedContext?.trim();
-  if (trimmedContext) {
-    messages.push({
-      role: 'user',
-      content: `Shared context for all delegated agent tasks:\n${trimmedContext}`,
-    });
-  }
-  messages.push({
-    role: 'user',
-    content: total > 1
-      ? `Delegated agent task ${index + 1} of ${total}:\n${task}`
-      : task,
-  });
-  return messages;
 }

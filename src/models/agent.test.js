@@ -53,8 +53,8 @@ class AgentServerMock extends EventTarget {
 
   static instances = [];
   static handlers = {};
-  static capabilities = { agentRunProtocol: 4, wsProtocol: 1 };
-  static reset(handlers = {}, capabilities = { agentRunProtocol: 4, wsProtocol: 1 }) {
+  static capabilities = { agentRunProtocol: 5, wsProtocol: 1 };
+  static reset(handlers = {}, capabilities = { agentRunProtocol: 5, wsProtocol: 1 }) {
     AgentServerMock.instances = [];
     AgentServerMock.handlers = handlers;
     AgentServerMock.capabilities = capabilities;
@@ -464,14 +464,14 @@ test('stopping an in-flight run continuation does not wait for the server reply'
 });
 
 test('sandbox runs reject an outdated agent run protocol before starting', async () => {
-  AgentServerMock.reset(defaultWsHandlers(), { agentRunProtocol: 3 });
+  AgentServerMock.reset(defaultWsHandlers(), { agentRunProtocol: 4 });
   const restore = installBrowserMocks(AgentServerMock, async () => { throw new Error('no http'); });
 
   try {
     await assert.rejects(
       startRemoteAgentRun('https://sandbox.example', { sessionId: 'one' }),
       (error) => {
-        assert.match(error.message, /runtime is outdated.*protocol 3.*4 required/i);
+        assert.match(error.message, /runtime is outdated.*protocol 4.*5 required/i);
         assert.equal(error.code, 'AGENT_RUN_PROTOCOL_OUTDATED');
         return true;
       }
@@ -489,7 +489,7 @@ test('sandbox run reattachment also rejects an outdated runtime protocol', async
   try {
     await assert.rejects(
       assertRemoteAgentRunProtocol('https://sandbox.example'),
-      /runtime is outdated.*protocol 2.*4 required/i
+      /runtime is outdated.*protocol 2.*5 required/i
     );
   } finally {
     restore();
