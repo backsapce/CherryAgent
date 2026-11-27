@@ -35,7 +35,7 @@ const ImagePreview = ({
   const [error, setError] = useState(false);
   const [swipeOffset, setSwipeOffset] = useState(0);
   const [isSwiping, setIsSwiping] = useState(false);
-  const [aiMeta, setAiMeta] = useState(null);
+  const [metadata, setMetadata] = useState(null);
   const [naturalSize, setNaturalSize] = useState(null);
   const [copiedAiFieldKey, setCopiedAiFieldKey] = useState(null);
   const swipeGestureRef = useRef(null);
@@ -43,8 +43,14 @@ const ImagePreview = ({
   const overlayMouseDownRef = useRef(null);
   const copiedAiFieldTimerRef = useRef(null);
   const imageUrl = sourceUrl || loadedImageUrl;
+  const imageMetadata = metadata?.url === imageUrl ? metadata : null;
+  const aiMeta = imageMetadata?.value;
   const aiInfoFields = useMemo(() => buildAiInfoFields(aiMeta, naturalSize, t), [aiMeta, naturalSize, t]);
-  const hasAiInfo = aiInfoFields.length > 0 || aiMeta?.ambiguousOutput;
+  const hasImageInfo = !error && Boolean(naturalSize || aiMeta);
+  const aiInfoStatus = !imageMetadata ? 'filemanage.aiInfoLoading'
+    : imageMetadata.unavailable ? 'filemanage.aiInfoUnavailable'
+    : !aiMeta ? 'filemanage.aiNoMetadata'
+    : null;
   const setAiInfoVisible = (visible) => onAiInfoVisibilityChange?.(visible);
 
   const resetSwipe = () => {
@@ -165,14 +171,15 @@ const ImagePreview = ({
     if (!imageUrl) return undefined;
 
     (async () => {
-      let meta = null;
+      let value;
       try {
-        const buffer = await (await fetch(imageUrl)).arrayBuffer();
-        meta = await parseAiImageMeta(buffer, downloadName || fileName);
+        const response = await fetch(imageUrl);
+        if (!response.ok) throw new Error('Could not read the image bytes');
+        value = await parseAiImageMeta(await response.arrayBuffer(), downloadName || fileName);
       } catch {
-        // Metadata is optional; leave the button hidden when it can't be read.
+        // The browser can display an image even when fetch cannot read its bytes.
       }
-      if (!disposed) setAiMeta(meta);
+      if (!disposed) setMetadata({ url: imageUrl, value, unavailable: value === undefined });
     })();
 
     return () => {
@@ -185,7 +192,7 @@ const ImagePreview = ({
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (showAiInfo) {
+        if (hasImageInfo && showAiInfo) {
           onAiInfoVisibilityChange?.(false);
         } else {
           onClose();
@@ -205,7 +212,7 @@ const ImagePreview = ({
       document.body.style.overflow = previousOverflow;
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [hasNext, hasPrevious, onClose, onAiInfoVisibilityChange, onNext, onPrevious, showAiInfo]);
+  }, [hasImageInfo, hasNext, hasPrevious, onClose, onAiInfoVisibilityChange, onNext, onPrevious, showAiInfo]);
 
   return createPortal(
     <div
@@ -232,7 +239,7 @@ const ImagePreview = ({
             </button>
           </div>
           <div className="image-preview-actions">
-            {hasAiInfo && (
+            {hasImageInfo && (
               <button
                 className={`image-preview-ai-toggle${showAiInfo ? ' active' : ''}`}
                 type="button"
@@ -281,17 +288,22 @@ const ImagePreview = ({
           )}
         </div>
       </div>
-      {hasAiInfo && showAiInfo && (
+      {hasImageInfo && showAiInfo && (
         <aside className="image-preview-ai-panel" aria-label={t('filemanage.aiInfo')} onClick={(event) => event.stopPropagation()}>
           <div className="image-preview-ai-panel-header">
             <Sparkles width={16} height={16} />
-            <span className="image-preview-ai-source">{aiMeta.sourceLabel}</span>
+            <span className="image-preview-ai-source">{aiMeta?.sourceLabel ?? t('filemanage.aiInfo')}</span>
             <button className="image-preview-ai-close" type="button" onClick={() => setAiInfoVisible(false)} title={t('filemanage.close')} aria-label={t('filemanage.close')}>
               <X width={16} height={16} />
             </button>
           </div>
           <div className="image-preview-ai-fields">
-            {aiMeta.ambiguousOutput && (
+            {aiInfoStatus && (
+              <div className="image-preview-ai-field" role="status">
+                <div className="image-preview-ai-field-value">{t(aiInfoStatus)}</div>
+              </div>
+            )}
+            {aiMeta?.ambiguousOutput && (
               <div className="image-preview-ai-field">
                 <div className="image-preview-ai-field-value">{t('filemanage.aiAmbiguousOutput')}</div>
               </div>

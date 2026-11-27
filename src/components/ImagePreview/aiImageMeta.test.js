@@ -456,6 +456,24 @@ test('buildAiInfoFields prefers the decoded image size over workflow resolution'
   assert.equal(fields.find((field) => field.key === 'aiResolution').value, '2048x3072');
 });
 
+test('buildAiInfoFields shows only the decoded resolution for a JPEG without generation metadata', async () => {
+  // JPEG metadata fixture: JFIF APP0, no EXIF APP1.
+  const jpeg = Uint8Array.of(
+    0xff, 0xd8, 0xff, 0xe0, 0, 16,
+    0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+    0xff, 0xd9,
+  );
+  const meta = await parseAiImageMeta(jpeg.buffer, 'photo.jpg');
+  assert.equal(meta, null);
+  assert.deepEqual(buildAiInfoFields(meta, null, (key) => key), []);
+  assert.deepEqual(buildAiInfoFields(meta, { width: 944, height: 1680 }, (key) => key), [{
+    key: 'aiResolution',
+    label: 'filemanage.aiResolution',
+    value: '944x1680',
+    multiline: false,
+  }]);
+});
+
 test('buildAiInfoFields falls back to workflow resolution while the image is loading', () => {
   const fields = buildAiInfoFields(
     { source: 'x', sourceLabel: 'X', prompt: 'p', loras: [], resolution: '832x1216' },

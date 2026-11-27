@@ -449,16 +449,16 @@ const AI_INFO_FIELDS = [
  * i18n key (e.g. "filemanage.aiPrompt") to a label. The resolution prefers the
  * decoded image dimensions (`naturalSize`) — the workflow's latent size can
  * differ from the shipped file after upscaling — and falls back to metadata
- * while the image is still loading.
+ * while the image is still loading. Decoded dimensions are available even
+ * when the image has no readable generation metadata.
  */
 export function buildAiInfoFields(meta, naturalSize, translate) {
-  if (!meta) return [];
   const values = {
     ...meta,
-    lorasText: meta.loras?.length
+    lorasText: meta?.loras?.length
       ? meta.loras.map((lora) => (lora.strength === null || lora.strength === undefined ? lora.name : `${lora.name} (${lora.strength})`)).join('\n')
       : null,
-    resolution: naturalSize ? `${naturalSize.width}x${naturalSize.height}` : meta.resolution,
+    resolution: naturalSize ? `${naturalSize.width}x${naturalSize.height}` : meta?.resolution,
   };
   return AI_INFO_FIELDS
     .filter(([, property]) => values[property] !== null && values[property] !== undefined && values[property] !== '')
