@@ -64,7 +64,6 @@ for (const maxRounds of [1, 2]) {
     const events = [];
     const executions = [];
     await withFetch(async (url, init) => {
-      if (String(url) === 'https://models.dev/api.json') return Response.json({});
       assert.equal(String(url), 'https://gateway.example/tenant/v1/responses?api-version=test');
       assert.equal(new Headers(init.headers).get('authorization'), 'Bearer test-key');
       requests.push(JSON.parse(init.body));
@@ -150,7 +149,7 @@ test('custom generation URLs resolve model discovery to the sibling endpoint', a
 test('custom Responses surfaces the gateway failure after partial output', async () => {
   let requests = 0;
   await withFetch(async (url) => {
-    if (String(url) === 'https://models.dev/api.json') return Response.json({});
+    assert.equal(String(url), 'https://gateway.example/tenant/v1/responses?api-version=test');
     requests++;
     return sse([
       ...text('msg_partial', 'Partial text.').slice(0, 2),

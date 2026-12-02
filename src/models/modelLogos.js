@@ -12,7 +12,7 @@ export const MODELS_DEV_LOGOS_URL = 'https://models.dev/logos';
 
 /**
  * CherryAgent provider type → models.dev provider id.
- * (Kept in sync with the context-window lookup in llm.js, which imports it.)
+ * Shared by metadata and logo lookups.
  */
 export const MODELS_DEV_PROVIDER = {
   openai: 'openai',
@@ -73,8 +73,8 @@ export function inferModelFamilyProvider(modelId) {
 }
 
 /**
- * Provider id candidates for models.dev lookups, ordered for catalog queries
- * (context windows): the connection's own provider first, then the lab prefix
+ * Provider id candidates for models.dev lookups: the connection's own
+ * provider first, then the lab prefix
  * embedded in routed model ids (`anthropic/claude-...` via OpenRouter or an
  * OpenAI-compatible endpoint), then the lab inferred from a bare model name
  * (`custom-openai` + `gpt-4o` is an OpenAI model).

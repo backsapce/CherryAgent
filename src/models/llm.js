@@ -21,9 +21,8 @@ import qwen from './providers/qwen.js';
 import deepseek from './providers/deepseek.js';
 import customOpenai from './providers/custom-openai.js';
 import { loadSettings, saveSettings } from './settings.js';
-import { getModelsDevProviderCandidates } from './modelLogos.js';
 import { getStaticContextWindow } from './contextWindow.js';
-import { loadModelsDevCatalog } from './modelsDevCatalog.js';
+import { findModelsDevModel } from './modelsDevCatalog.js';
 import { streamText } from 'ai';
 import { createLanguageModel, toModelMessages } from './ai.js';
 import {
@@ -147,56 +146,16 @@ function publicLlm(llmConfig) {
   };
 }
 
-function normalizeModelsDevModelId(model) {
-  return String(model || '').trim().replace(/^models\//, '');
-}
-
 function getModelsDevLimit(modelInfo) {
-  const limit = modelInfo?.limit?.context ?? modelInfo?.context ?? modelInfo?.contextWindow;
-  const numeric = Number(limit);
-  return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
-}
-
-function getModelsDevModelCandidates(modelId) {
-  const normalized = normalizeModelsDevModelId(modelId);
-  const candidates = [normalized];
-  if (normalized.includes('/')) {
-    candidates.push(normalized.split('/').slice(1).join('/'));
-  }
-  candidates.push(normalized.replace(/(\d)\.(\d)/g, '$1-$2'));
-  return [...new Set(candidates.filter(Boolean))];
-}
-
-function findModelsDevContextWindow(catalog, providerId, modelId) {
-  const providerCandidates = getModelsDevProviderCandidates(providerId, modelId);
-  const modelCandidates = getModelsDevModelCandidates(modelId);
-
-  for (const candidateProvider of providerCandidates) {
-    const provider = catalog?.[candidateProvider];
-    if (!provider?.models) continue;
-    for (const candidateModel of modelCandidates) {
-      const limit = getModelsDevLimit(provider.models[candidateModel]);
-      if (limit) return limit;
-    }
-  }
-
-  for (const provider of Object.values(catalog || {})) {
-    if (!provider?.models) continue;
-    for (const candidateModel of modelCandidates) {
-      const limit = getModelsDevLimit(provider.models[candidateModel]);
-      if (limit) return limit;
-    }
-  }
-
-  return null;
+  const limit = modelInfo?.limit?.context;
+  return Number.isFinite(limit) && limit > 0 ? limit : null;
 }
 
 async function resolveContextWindow(providerId, modelId) {
   if (!providerId || !modelId) return null;
   try {
-    const catalog = await loadModelsDevCatalog();
-    return findModelsDevContextWindow(catalog, providerId, modelId)
-      || getStaticContextWindow(providerId, modelId);
+    const info = await findModelsDevModel(providerId, modelId, getModelsDevLimit);
+    return getModelsDevLimit(info) || getStaticContextWindow(providerId, modelId);
   } catch (err) {
     console.warn('Failed to fetch model context window from models.dev:', err.message);
     return getStaticContextWindow(providerId, modelId);

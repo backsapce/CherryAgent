@@ -1,4 +1,4 @@
-import { loadModelsDevCatalog } from './modelsDevCatalog.js';
+import { findModelsDevModel } from './modelsDevCatalog.js';
 import { resolveCustomOpenAiEndpoint } from './providers/custom-openai.js';
 
 export { resetModelsDevCatalog as resetReasoningCatalog } from './modelsDevCatalog.js';
@@ -39,23 +39,14 @@ function providerEfforts(provider, api) {
 
 export const normalizeReasoningEffort = (value) => EFFORT_ORDER.includes(value) ? value : null;
 
-function effortValuesFromInfo(info) {
-  const options = Array.isArray(info?.reasoning_options) ? info.reasoning_options : [];
-  const values = options.flatMap((option) => (
-    option?.type === 'effort' && Array.isArray(option.values) ? option.values : []
-  ));
-  return [...new Set(values.map((value) => String(value)))].filter((value) => EFFORT_ORDER.includes(value));
-}
-
 export function reasoningLevels(provider, model, info, { api } = {}) {
-  if (info?.reasoning === false) return [];
-  // models.dev carries per-model effort lists (e.g. gpt-5.2: none..xhigh,
-  // claude-opus-4-8: low..max); prefer them over hardcoded heuristics.
+  const reasoning = info?.capabilities?.reasoning;
+  if (reasoning?.supported !== true) return [];
+  // Prefer v2's explicit effort list to heuristics, but only expose values the
+  // request path can send.
   const supported = providerEfforts(provider, api);
-  const catalogValues = effortValuesFromInfo(info);
-  if (catalogValues.length) return supported.filter((effort) => catalogValues.includes(effort));
+  if (Array.isArray(reasoning.effort)) return supported.filter((effort) => reasoning.effort.includes(effort));
   // Fallback for models without effort metadata in the catalog.
-  if (!info?.reasoning) return [];
   if (provider === 'anthropic') {
     return /claude-(?:opus-4-[6-9]|sonnet-4-[6-9]|[a-z]+-5)/.test(model) ? REASONING_EFFORTS : [];
   }
@@ -74,14 +65,8 @@ export async function resolveReasoningLevels(provider, model, { allowUnknown = f
   // catalog metadata. With no selected effort, the request stays automatic.
   const fallback = allowUnknown ? supported : [];
   try {
-    const data = await loadModelsDevCatalog();
-    const providerId = { gemini: 'google', qwen: 'alibaba' }[provider] || provider;
-    const id = String(model || '').replace(/^models\//, '');
-    let info = data[providerId]?.models?.[id];
-    if (!info && ['custom-openai', 'openrouter'].includes(provider)) {
-      const bare = id.includes('/') ? id.slice(id.indexOf('/') + 1) : id;
-      info = Object.values(data).map((entry) => entry.models?.[id] || entry.models?.[bare]).find(Boolean);
-    }
+    const id = String(model || '').trim().replace(/^models\//, '');
+    const info = await findModelsDevModel(provider, id);
     return info ? reasoningLevels(provider, id, info, { api }) : fallback;
   } catch { return fallback; }
 }
