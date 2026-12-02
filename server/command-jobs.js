@@ -125,11 +125,15 @@ export function createCommandJobManager({
     renameSync(temporary, target);
   };
 
+  // Every waiter decides for itself whether a notification concerns it: a
+  // default waiter wakes on any state change (log output included), an
+  // until-terminal waiter sleeps through non-terminal ones and stays
+  // registered. Iterating a snapshot keeps a declined waiter from being
+  // visited twice while a woken one deregisters mid-loop.
   const notify = (id) => {
     const pending = waiters.get(id);
     if (!pending) return;
-    waiters.delete(id);
-    for (const resolve of pending) resolve();
+    for (const wake of [...pending]) wake();
   };
 
   const terminateFailedJob = (handle) => {
@@ -342,17 +346,26 @@ export function createCommandJobManager({
     return job ? snapshot(job, cursor) : null;
   };
 
-  const wait = async (id, { cursor = 0, waitMs = 30_000, signal } = {}) => {
+  /**
+   * Block until the job settles or waitMs elapses, then return a snapshot
+   * read from cursor. By default (the job.subscribe push path) any state
+   * change, log output included, ends the wait so pushes stay live. With
+   * untilTerminal the waiter ignores log output and returns only on a
+   * terminal status, the timer, or abort, so a chatty job cannot cut a
+   * wait_command short; the log accumulates and is read at the end.
+   */
+  const wait = async (id, { cursor = 0, waitMs = 30_000, signal, untilTerminal = false } = {}) => {
     const initial = get(id, cursor);
     if (!initial) return null;
-    if (TERMINAL_STATUSES.has(initial.status) || initial.nextCursor > initial.logCursor || waitMs <= 0) return initial;
+    const settled = () => TERMINAL_STATUSES.has(jobs.get(id)?.status);
+    if (settled() || (!untilTerminal && initial.nextCursor > initial.logCursor) || waitMs <= 0) return initial;
     if (signal?.aborted) throw abortError();
 
     await new Promise((resolve, reject) => {
       let timer;
       const removeWaiter = () => {
         const pending = waiters.get(id);
-        pending?.delete(finish);
+        pending?.delete(wake);
         if (pending?.size === 0) waiters.delete(id);
       };
       const finish = () => {
@@ -366,8 +379,14 @@ export function createCommandJobManager({
         removeWaiter();
         reject(abortError());
       };
+      const wake = () => {
+        // Log appends notify too; an until-terminal wait keeps sleeping until
+        // the job actually settles or its budget runs out.
+        if (untilTerminal && !settled()) return;
+        finish();
+      };
       if (!waiters.has(id)) waiters.set(id, new Set());
-      waiters.get(id).add(finish);
+      waiters.get(id).add(wake);
       signal?.addEventListener('abort', abort, { once: true });
       timer = setTimeout(finish, clampInteger(waitMs, 1, MAX_WAIT_MS));
     });

@@ -93,7 +93,7 @@ const REMOTE_TOOL_SCHEMAS = [
   },
   {
     name: 'wait_command',
-    description: 'Start a background command and wait for it in one call (pass command), or keep waiting on an existing job (pass job_id with cursor): blocks for up to wait_seconds (default 30, at most 7 days) and returns early on completion or new logs; the user sees the remaining wait time. This runtime serves long waits in bounded slices: when a wait is cut short, the result says so and you should call wait_command again with the job_id (or schedule_wakeup when the turn should end now and resume later).',
+    description: 'Start a background command and wait for it in one call (pass command), or keep waiting on an existing job (pass job_id with cursor): blocks until the command finishes or wait_seconds (default 30, at most 7 days) elapse and returns the log accumulated since cursor; new output alone never ends the wait, and the user sees the remaining wait time. This runtime serves long waits in slices of up to 60 seconds: when a wait is cut short the result says so, and you should call wait_command again with the job_id (or schedule_wakeup when the turn should end now and resume later).',
     parameters: TOOL_PARAMETER_SCHEMAS.wait_command,
   },
   {
@@ -1206,13 +1206,17 @@ async function waitCommandInSlices(waitCommand, input, context) {
   let result = null;
   while (waitedMs < budgetMs) {
     const sliceMs = Math.min(SANDBOX_WAIT_SLICE_MS, budgetMs - waitedMs);
-    result = await waitCommand(jobId, { cursor, waitMs: sliceMs, signal: context?.signal });
+    // untilTerminal makes every slice block for its full length unless the
+    // job settles: log output alone never ends a slice, so the wait ends only
+    // on completion, the budget, or abort. The slice boundary exists purely
+    // to emit the progress event below (idle watchdog + UI countdown); each
+    // slice re-reads from the original cursor so the final result carries the
+    // whole log since it.
+    result = await waitCommand(jobId, {
+      cursor, waitMs: sliceMs, signal: context?.signal, untilTerminal: true,
+    });
     if (!result || typeof result !== 'object') return result;
-    // The underlying wait already returns early on new output; surface that
-    // immediately instead of draining further slices.
-    if (WAIT_TERMINAL_STATUSES.has(result.status) || (result.logSize || 0) > (result.logCursor || 0)) {
-      return result;
-    }
+    if (WAIT_TERMINAL_STATUSES.has(result.status)) return result;
     waitedMs += sliceMs;
     if (waitedMs < budgetMs) {
       // Emits a tool-status event: keeps the run idle watchdog and the

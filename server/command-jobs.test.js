@@ -224,3 +224,93 @@ test('an incomplete log tail waits for terminal status, then drains', { timeout:
   assert.equal(last.nextCursor, damaged.length);
   assert.equal(last.hasMore, false);
 });
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const outcome = (promise, ms = 60) => Promise.race([
+  promise.then(() => 'resolved', () => 'rejected'),
+  delay(ms).then(() => 'pending'),
+]);
+
+test('a default wait wakes on log output and reports the job as still running', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  const waiting = manager.wait(job.job_id, { cursor: 0, waitMs: 5_000 });
+  handles[0].stdout('line\n');
+  const state = await waiting;
+  assert.equal(state.status, 'running');
+  assert.equal(state.log, 'line\n');
+});
+
+test('an until-terminal wait sleeps through log output and still wakes on completion', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  const waiting = manager.wait(job.job_id, { cursor: 0, waitMs: 5_000, untilTerminal: true });
+  handles[0].stdout('first\n');
+  assert.equal(await outcome(waiting), 'pending');
+  handles[0].stderr('second\n');
+  assert.equal(await outcome(waiting), 'pending');
+  // The declined notifications must have left the waiter registered.
+  handles[0].finish({ code: 3, status: 'exited' });
+  const state = await waiting;
+  assert.equal(state.status, 'failed');
+  assert.equal(state.exit_code, 3);
+  assert.equal(state.log, 'first\nsecond\n');
+  assert.equal(state.nextCursor, 13);
+});
+
+test('an until-terminal wait stops at its budget even when the job keeps logging', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  const startedAt = Date.now();
+  const waiting = manager.wait(job.job_id, { cursor: 0, waitMs: 120, untilTerminal: true });
+  handles[0].stdout('first\n');
+  handles[0].stdout('second\n');
+  const state = await waiting;
+  assert.equal(state.status, 'running');
+  assert.equal(state.log, 'first\nsecond\n');
+  assert.ok(Date.now() - startedAt >= 100, 'wait returned before its budget elapsed');
+});
+
+test('an until-terminal wait does not short-circuit on output that already exists at the cursor', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  handles[0].stdout('already here\n');
+  const before = manager.get(job.job_id, 0);
+  assert.equal(before.log, 'already here\n');
+
+  const startedAt = Date.now();
+  const waiting = manager.wait(job.job_id, { cursor: 0, waitMs: 100, untilTerminal: true });
+  assert.equal(await outcome(waiting, 40), 'pending');
+  const state = await waiting;
+  assert.equal(state.status, 'running');
+  assert.equal(state.log, 'already here\n');
+  assert.ok(Date.now() - startedAt >= 80, 'wait returned before its budget elapsed');
+});
+
+test('default and until-terminal waiters on one job are woken independently', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  const pushWaiter = manager.wait(job.job_id, { cursor: 0, waitMs: 5_000 });
+  const terminalWaiter = manager.wait(job.job_id, { cursor: 0, waitMs: 5_000, untilTerminal: true });
+  handles[0].stdout('progress\n');
+  const pushed = await pushWaiter;
+  assert.equal(pushed.status, 'running');
+  assert.equal(pushed.log, 'progress\n');
+  assert.equal(await outcome(terminalWaiter), 'pending');
+
+  handles[0].finish();
+  const settled = await terminalWaiter;
+  assert.equal(settled.status, 'completed');
+  assert.equal(settled.log, 'progress\n');
+});
+
+test('an until-terminal wait can still be aborted while it sleeps through output', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  const controller = new AbortController();
+  const waiting = manager.wait(job.job_id, { cursor: 0, waitMs: 5_000, untilTerminal: true, signal: controller.signal });
+  handles[0].stdout('progress\n');
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  handles[0].finish();
+});

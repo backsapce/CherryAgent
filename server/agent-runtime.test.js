@@ -289,7 +289,7 @@ test('sandbox background command dispatch preserves job ids, cursors, waits, and
       return { job_id: id, status: 'running', nextCursor: cursor + 5 };
     },
     waitCommand: async (id, options) => {
-      calls.push(['wait', id, options.cursor, options.waitMs, options.signal]);
+      calls.push(['wait', id, options.cursor, options.waitMs, options.signal, options.untilTerminal]);
       return { job_id: id, status: 'completed', nextCursor: options.cursor };
     },
     stopCommand: async (id) => {
@@ -314,6 +314,7 @@ test('sandbox background command dispatch preserves job ids, cursors, waits, and
   ]);
   assert.deepEqual(calls[2].slice(0, 4), ['wait', 'job-one', 15, 12_000]);
   assert.strictEqual(calls[2][4], controller.signal);
+  assert.equal(calls[2][5], true, 'tool waits must block until the job settles');
   assert.deepEqual(calls[3], ['stop', 'job-one']);
 });
 
@@ -361,7 +362,7 @@ test('sandbox wait_command slices long waits and reports the remainder', async (
   const dispatch = createRuntimeToolDispatcher({
     execCommand: async () => ({ stdout: '', stderr: '', code: 0 }),
     waitCommand: async (id, options) => {
-      calls.push(['wait', id, options.cursor, options.waitMs]);
+      calls.push(['wait', id, options.cursor, options.waitMs, options.untilTerminal]);
       return {
         job_id: id,
         status: 'running',
@@ -380,11 +381,12 @@ test('sandbox wait_command slices long waits and reports the remainder', async (
     job_id: 'job-slow', cursor: 40, wait_seconds: 90,
   }, { onToolUpdate: (update) => updates.push(update) }));
 
-  // 90s requested, served as 20s slices up to the 60s per-call budget.
+  // 90s requested, served as 20s slices up to the 60s per-call budget; every
+  // slice must block until the job settles, not until it logs.
   assert.deepEqual(calls, [
-    ['wait', 'job-slow', 40, 20_000],
-    ['wait', 'job-slow', 40, 20_000],
-    ['wait', 'job-slow', 40, 20_000],
+    ['wait', 'job-slow', 40, 20_000, true],
+    ['wait', 'job-slow', 40, 20_000, true],
+    ['wait', 'job-slow', 40, 20_000, true],
   ]);
   assert.equal(result.status, 'running');
   assert.equal(result.wait.incomplete, true);
@@ -401,19 +403,24 @@ test('sandbox wait_command slices long waits and reports the remainder', async (
   ]);
 });
 
-test('sandbox wait_command returns early when a slice surfaces new logs', async () => {
+test('sandbox wait_command keeps waiting through new logs until the job settles', async () => {
   const calls = [];
   const dispatch = createRuntimeToolDispatcher({
     execCommand: async () => ({ stdout: '', stderr: '', code: 0 }),
     waitCommand: async (id, options) => {
-      calls.push(['wait', id, options.cursor]);
+      calls.push(['wait', id, options.cursor, options.waitMs, options.untilTerminal]);
+      // Slices re-read from the requested cursor, so each result carries the
+      // whole log so far; the job settles during the second slice.
+      const lines = calls.length === 1 ? 'epoch 1/10\n' : 'epoch 1/10\nepoch 2/10\n';
+      const settled = calls.length >= 2;
       return {
         job_id: id,
-        status: 'running',
-        log: 'epoch 1/10\n',
+        status: settled ? 'completed' : 'running',
+        exit_code: settled ? 0 : null,
+        log: lines,
         logCursor: options.cursor,
-        nextCursor: options.cursor + 12,
-        logSize: options.cursor + 12,
+        nextCursor: options.cursor + Buffer.byteLength(lines),
+        logSize: options.cursor + Buffer.byteLength(lines),
       };
     },
     listFiles: async () => [],
@@ -425,9 +432,58 @@ test('sandbox wait_command returns early when a slice surfaces new logs', async 
     job_id: 'job-logs', cursor: 0, wait_seconds: 3_600,
   }));
 
-  assert.equal(calls.length, 1);
-  assert.equal(result.log, 'epoch 1/10\n');
+  // The first slice surfaced output but the job was still running: that must
+  // not end the wait. The second slice saw completion and returned.
+  assert.deepEqual(calls, [
+    ['wait', 'job-logs', 0, 20_000, true],
+    ['wait', 'job-logs', 0, 20_000, true],
+  ]);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.log, 'epoch 1/10\nepoch 2/10\n');
   assert.equal(result.wait, undefined);
+});
+
+test('sandbox wait_command spends its whole budget on a job that only logs', async () => {
+  const calls = [];
+  const updates = [];
+  const dispatch = createRuntimeToolDispatcher({
+    execCommand: async () => ({ stdout: '', stderr: '', code: 0 }),
+    waitCommand: async (id, options) => {
+      calls.push(['wait', id, options.cursor, options.waitMs, options.untilTerminal]);
+      return {
+        job_id: id,
+        status: 'running',
+        log: `tick ${calls.length}\n`,
+        logCursor: options.cursor,
+        nextCursor: options.cursor + 7,
+        logSize: options.cursor + 7,
+      };
+    },
+    listFiles: async () => [],
+    readFile: async () => '',
+    writeFile: async () => {},
+  });
+
+  const result = JSON.parse(await dispatch('wait_command', {
+    job_id: 'job-chatty', cursor: 0, wait_seconds: 50,
+  }, { onToolUpdate: (update) => updates.push(update) }));
+
+  // Every slice returned fresh output, yet the wait ran its full budget.
+  assert.deepEqual(calls, [
+    ['wait', 'job-chatty', 0, 20_000, true],
+    ['wait', 'job-chatty', 0, 20_000, true],
+    ['wait', 'job-chatty', 0, 10_000, true],
+  ]);
+  // The requested wait ran to completion without the job settling, so there
+  // is no truncated remainder to report — the running status says it timed out.
+  assert.equal(result.status, 'running');
+  assert.equal(result.wait, undefined);
+  assert.deepEqual(updates, [
+    { waitBudgetSeconds: 50 },
+    { waitedSeconds: 20, remainingSeconds: 30 },
+    { waitedSeconds: 40, remainingSeconds: 10 },
+  ]);
 });
 
 test('sandbox wake-up dispatch delegates scheduling to the run manager', async () => {
