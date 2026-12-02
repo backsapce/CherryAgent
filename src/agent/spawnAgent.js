@@ -54,8 +54,8 @@ export const SPAWN_AGENT_TOOL = {
       max_rounds: {
         type: 'integer',
         minimum: 1,
-        maximum: 6,
-        description: 'Maximum tool-use rounds for the delegated agent run. Defaults to 4.',
+        maximum: 600,
+        description: 'Maximum tool-use rounds for the delegated agent run. Defaults to 400.',
       },
     },
     required: [],
@@ -74,7 +74,7 @@ export async function spawnAgents(input, context, adapters) {
   const { task, tasks, shared_context, agent_id, agent_name, max_rounds } = input;
   const requested = normalizeSpawnTasks({ task, tasks, agentId: agent_id, agentName: agent_name });
   if (!requested.length) return 'Error running delegated agent task: provide task or tasks.';
-  const maxRounds = Math.min(Math.max(Math.trunc(Number(max_rounds)) || 4, 1), 6);
+  const maxRounds = Math.min(Math.max(Math.trunc(Number(max_rounds)) || 400, 1), 600);
   const results = await runSpawnedAgents(requested, shared_context, maxRounds, context, adapters);
   return truncateMiddle(results.join('\n\n---\n\n'), 80_000, 'tool result truncated');
 }

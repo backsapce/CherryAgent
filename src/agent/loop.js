@@ -21,8 +21,8 @@ import { getStaticContextWindow } from '../models/contextWindow.js';
 import { readAgentAgentsFile } from '../vfs/opfs.js';
 import { getAgent, getWorkspaceDirName } from '../agents/agents.js';
 
-const DEFAULT_MAX_ROUNDS = 40;
-const ABSOLUTE_MAX_ROUNDS = 80;
+const DEFAULT_MAX_ROUNDS = 4000;
+const ABSOLUTE_MAX_ROUNDS = 8000;
 const DEFAULT_MODEL_MAX_RETRIES = 2;
 const ABSOLUTE_MODEL_MAX_RETRIES = 5;
 const DEFAULT_SANDBOX_MODEL_TIMEOUT = Object.freeze({
