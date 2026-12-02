@@ -15,6 +15,7 @@ import { loadMemory } from './memory.js';
 import { buildSandboxSkillFiles, buildSkillsSection } from './skills.js';
 import { compactToolResultForModel } from './toolObservation.js';
 import { AGENT_EVENT_VERSION, createAgentEventState, applyAgentEvent } from './events.js';
+import { appendStreamingOutput } from './streamingOutput.js';
 import { createToolLoopGuard } from './loopSafety.js';
 import { assessToolCommandDanger } from './dangerousCommand.js';
 import { getStaticContextWindow } from '../models/contextWindow.js';
@@ -29,7 +30,6 @@ const DEFAULT_SANDBOX_MODEL_TIMEOUT = Object.freeze({
   stepMs: 5 * 60_000,
   chunkMs: 90_000,
 });
-const STREAMING_TOOL_OUTPUT_MAX_CHARS = 80_000;
 const WAKEUP_SCHEDULED_CONTROL_CODE = 'CHERRY_WAKEUP_SCHEDULED';
 const WAKEUP_SCHEDULED_CONTROL_BRAND = Symbol('cherry-wakeup-scheduled');
 
@@ -437,11 +437,24 @@ async function executeAgentTool({ toolCallId, toolName, input, signal, toolConte
     if (chunk?.stderr) streamingStderr = appendStreamingOutput(streamingStderr, chunk.stderr, 'stderr');
     if (chunk?.stdout) terminalOutput = appendStreamingOutput(terminalOutput, chunk.stdout, 'terminal');
     if (chunk?.stderr) terminalOutput = appendStreamingOutput(terminalOutput, chunk.stderr, 'terminal');
+    // Job tools stream incremental log segments. Publishing the delta instead
+    // of the cumulative text keeps one event per line instead of one event per
+    // line × output size, which matters for chatty long-running jobs.
+    const terminalOutputDelta = typeof chunk?.terminalOutputDelta === 'string'
+      ? chunk.terminalOutputDelta
+      : undefined;
+    if (terminalOutputDelta) terminalOutput = appendStreamingOutput(terminalOutput, terminalOutputDelta, 'terminal');
+    // Progress-only updates (wait budgets, exit metadata) re-publish nothing:
+    // the reducer already holds the terminal text, and repeating the whole
+    // window on every heartbeat would bloat long-running run event logs.
+    const hasStreamText = Boolean(chunk?.stdout || chunk?.stderr);
     emit({
       type: 'tool-status',
       ...baseEvent,
       status: runningToolStatus(toolName, input),
-      ...(terminalOutput ? { terminalOutput } : {}),
+      ...(terminalOutputDelta !== undefined
+        ? { terminalOutputDelta }
+        : (hasStreamText && terminalOutput ? { terminalOutput } : {})),
       ...(chunk?.exitCode !== undefined ? { exitCode: chunk.exitCode } : {}),
       ...(chunk?.platform ? { platform: chunk.platform } : {}),
       ...(chunk?.shell ? { shell: chunk.shell } : {}),
@@ -1097,14 +1110,6 @@ function formatToolCallSummary(name, args = {}, result = '') {
     if (task.agent_name) return task.agent_name;
     return tasks.length > 1 ? `current agent task ${index + 1}` : 'current agent';
   }).join(', ');
-}
-
-function appendStreamingOutput(existing, chunk, streamName) {
-  const combined = `${existing || ''}${chunk || ''}`;
-  if (combined.length <= STREAMING_TOOL_OUTPUT_MAX_CHARS) return combined;
-  const notice = `[${streamName} streaming output trimmed to latest ${STREAMING_TOOL_OUTPUT_MAX_CHARS} chars]\n`;
-  const tailBudget = Math.max(1, STREAMING_TOOL_OUTPUT_MAX_CHARS - notice.length);
-  return `${notice}${combined.slice(-tailBudget)}`;
 }
 
 function formatAbortResult(stdout, stderr) {

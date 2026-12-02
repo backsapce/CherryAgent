@@ -27,7 +27,7 @@ import {
 } from './sessionScrollRestore';
 import { getScheduleWakeupRunAtMs } from './toolWakeupCountdown';
 import { formatWaitDuration, getWaitCommandStartedAtMs, getWaitCommandWaitSeconds } from './toolWaitCountdown';
-import { jobCommandHint, jobTerminalOutput, parseJobSnapshot } from './jobToolOutput';
+import { isJobToolName, jobCommandHint, jobTerminalText, parseJobSnapshot } from './jobToolOutput';
 import { resolveToolExpanded, toggleToolExpanded } from './toolExpansion';
 import { stripLegacyContextFileSummary } from '../../contextFiles';
 import { formatBytes, imageMimeFromPath } from '../../utils/misc.js';
@@ -883,14 +883,18 @@ const WaitCommandToolLabel = ({ label, waitSeconds, startedAtMs, active }) => {
 const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
   const { t } = useI18n();
   const isLegacyExecute = !!toolCall?.cmd;
-  const isRunningExecute = isLegacyExecute
+  // Commands that stay in flight for a while (execute, and wait_command which
+  // blocks on a managed job) auto-open so their streaming terminal is visible;
+  // quick job calls (start/get/stop) stay collapsed until clicked.
+  const autoExpandWhileRunning = isLegacyExecute
     ? !toolCall?.result
-    : toolCall?.name === 'execute_command' && ['pending', 'running'].includes(toolCall?.status);
+    : ['execute_command', 'wait_command'].includes(toolCall?.name)
+      && ['pending', 'running'].includes(toolCall?.status);
   // Live execute output auto-opens, but that must never swallow the click:
   // an explicit user toggle wins even while the command is still running.
   const [userExpanded, setUserExpanded] = useState(null);
-  const effectiveExpanded = resolveToolExpanded(userExpanded, isRunningExecute);
-  const toggleExpanded = () => setUserExpanded(toggleToolExpanded(userExpanded, isRunningExecute));
+  const effectiveExpanded = resolveToolExpanded(userExpanded, autoExpandWhileRunning);
+  const toggleExpanded = () => setUserExpanded(toggleToolExpanded(userExpanded, autoExpandWhileRunning));
 
   if (!toolCall) return null;
 
@@ -932,8 +936,11 @@ const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
     ? toolCall.exitCode
     : (typeof job?.exit_code === 'number' ? job.exit_code : undefined);
   const showShutdown = name === 'execute_command' && ['pending', 'running'].includes(status) && onStopStreaming;
-  const renderJobTerminal = !!job;
-  const renderTerminal = name === 'execute_command' || renderJobTerminal;
+  // Managed job tools always render as a terminal: a resolved call shows the
+  // snapshot's command + log, and a running call shows the command it is
+  // waiting on plus the log streamed so far.
+  const isJobCall = isJobToolName(name);
+  const renderTerminal = name === 'execute_command' || isJobCall;
   const isImageGeneration = isImageGenerationToolName(name);
   const imageReference = parseImageReference(toolCall);
   // A finished display-image call renders as just the picture — the
@@ -1004,7 +1011,7 @@ const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
       {effectiveExpanded && (detailOutput || (renderTerminal && ['pending', 'running'].includes(status))) && (
         <div className={`tool-output ${renderTerminal ? 'terminal-output' : ''}`}>
           {renderTerminal ? (
-            <ToolTerminal output={renderJobTerminal ? jobTerminalOutput(job) : executeTerminalOutput(toolCall)} />
+            <ToolTerminal output={isJobCall ? jobTerminalText(toolCall, job) : executeTerminalOutput(toolCall)} />
           ) : (
             <pre>{detailOutput}</pre>
           )}

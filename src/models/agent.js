@@ -392,8 +392,12 @@ export function getCommand(jobId, url, cursor = 0, signal) {
  * elapses. A dropped connection never ends the wait early — the subscription
  * is re-established until the budget is spent, and budget exhaustion settles
  * on a fresh job.get rather than a stale pushed snapshot.
+ *
+ * onUpdate(optional) receives every job.update push as it arrives (each one
+ * carries only the log segment after the previous cursor), so callers can
+ * stream live output while the wait itself keeps blocking.
  */
-export async function waitCommand(jobId, url, { cursor = 0, waitMs = 60_000, signal } = {}) {
+export async function waitCommand(jobId, url, { cursor = 0, waitMs = 60_000, signal, onUpdate } = {}) {
   assertManagedCommandRuntime(url);
   const boundedWaitMs = Math.min(MAX_COMMAND_WAIT_MS, Math.max(0, Number(waitMs) || 0));
   const conn = connFor(url);
@@ -405,7 +409,7 @@ export async function waitCommand(jobId, url, { cursor = 0, waitMs = 60_000, sig
 
   while (!signal?.aborted) {
     const resumeCursor = Number.isFinite(latest?.nextCursor) ? latest.nextCursor : cursor;
-    const attempt = await waitForJobPushes(conn, jobId, resumeCursor, deadline, signal);
+    const attempt = await waitForJobPushes(conn, jobId, resumeCursor, deadline, signal, onUpdate);
     if (attempt.snapshot) latest = mergeJobSnapshots(latest, attempt.snapshot);
     if (attempt.aborted) throw jobWaitAbortError(signal);
     if (attempt.error) throw attempt.error;
@@ -437,7 +441,7 @@ export async function waitCommand(jobId, url, { cursor = 0, waitMs = 60_000, sig
  * terminal, a hard error arrives, the deadline passes, or the subscription
  * breaks (reset/abort) — connection failures are the caller's cue to retry.
  */
-async function waitForJobPushes(conn, jobId, cursor, deadline, signal) {
+async function waitForJobPushes(conn, jobId, cursor, deadline, signal, onUpdate) {
   let merged = null;
   let hardError = null;
   let terminal = false;
@@ -451,6 +455,13 @@ async function waitForJobPushes(conn, jobId, cursor, deadline, signal) {
     onData: (type, data) => {
       if (type === 'job.update') {
         merged = mergeJobSnapshots(merged, data);
+        if (typeof onUpdate === 'function') {
+          try {
+            onUpdate(data);
+          } catch {
+            // Progress streaming must never break the wait itself.
+          }
+        }
         if (!terminal && TERMINAL_JOB_STATUSES.includes(merged.status)) {
           terminal = true;
           settle();

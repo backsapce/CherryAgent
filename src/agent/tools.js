@@ -388,12 +388,20 @@ registry.register({
     if (command && jobId) {
       throw new Error('wait_command: pass either command (start a new job and wait) or job_id (wait on an existing job), not both.');
     }
+    // Each push carries only the log segment after the previous cursor, so
+    // appending it to the live tool output streams the job while it runs.
+    const streamJobLog = (snapshot) => {
+      if (typeof snapshot?.log === 'string' && snapshot.log) {
+        ctx?.onToolUpdate?.({ terminalOutputDelta: snapshot.log });
+      }
+    };
     if (command) {
       const job = await startCommand(command, ctx.agentUrl, ctx?.signal);
       return JSON.stringify(await waitCommand(job.job_id, ctx.agentUrl, {
         cursor: 0,
         waitMs: waitSeconds * 1000,
         signal: ctx?.signal,
+        onUpdate: streamJobLog,
       }), null, 2);
     }
     if (!jobId) {
@@ -403,6 +411,7 @@ registry.register({
       cursor,
       waitMs: waitSeconds * 1000,
       signal: ctx?.signal,
+      onUpdate: streamJobLog,
     }), null, 2);
   },
 });

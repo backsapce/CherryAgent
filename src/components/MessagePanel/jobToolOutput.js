@@ -1,5 +1,10 @@
 const JOB_TOOL_NAMES = new Set(['start_command', 'wait_command', 'get_command', 'stop_command']);
 
+/** True for the managed-job tools whose result is a job snapshot. */
+export function isJobToolName(name) {
+  return JOB_TOOL_NAMES.has(name);
+}
+
 /**
  * Managed job tools (start/wait/get/stop_command) resolve with a pretty-printed
  * job snapshot. Expanding the block should not dump that JSON — the useful
@@ -49,4 +54,26 @@ export function jobTerminalOutput(job) {
     lines.push(`error: ${job.error}`);
   }
   return lines.join('\n');
+}
+
+/**
+ * Terminal text for a managed job tool call at any point in its life.
+ *
+ * A resolved snapshot is authoritative. While the call is still running there
+ * is no snapshot yet, so the command it is waiting on becomes the prompt line
+ * and the streamed log segments follow it — clicking the block must show
+ * output both while the job runs and after it finishes. Calls that failed
+ * before producing a snapshot fall back to their streamed output or error.
+ */
+export function jobTerminalText(toolCall, job = parseJobSnapshot(toolCall)) {
+  if (job) return jobTerminalOutput(job);
+  const command = jobCommandHint(toolCall?.parsedArgs);
+  const streamed = typeof toolCall?.terminalOutput === 'string' ? toolCall.terminalOutput : '';
+  if (command || streamed) {
+    return [
+      command ? `$ ${command}` : '',
+      streamed.replace(/\n+$/, ''),
+    ].filter(Boolean).join('\n');
+  }
+  return typeof toolCall?.result === 'string' ? toolCall.result : '';
 }

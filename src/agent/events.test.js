@@ -193,6 +193,41 @@ test('agent events retain streamed terminal output and exit metadata', () => {
   assert.equal(state.toolCalls[0].status, 'completed');
 });
 
+test('agent events append streamed terminal deltas instead of replacing them', () => {
+  let state = createAgentEventState();
+  state = applyAgentEvent(state, {
+    type: 'tool-call',
+    toolCallId: 'call-job',
+    toolName: 'wait_command',
+    input: { command: 'for i in 1 2 3; do echo "$i"; done' },
+  });
+  for (const line of ['1\n', '2\n', '3\n']) {
+    state = applyAgentEvent(state, {
+      type: 'tool-status',
+      toolCallId: 'call-job',
+      toolName: 'wait_command',
+      status: 'running',
+      terminalOutputDelta: line,
+    });
+  }
+  assert.equal(state.toolCalls[0].terminalOutput, '1\n2\n3\n');
+
+  // Deltas are capped to the newest window, matching the producer side.
+  for (let index = 0; index < 100; index += 1) {
+    state = applyAgentEvent(state, {
+      type: 'tool-status',
+      toolCallId: 'call-job',
+      toolName: 'wait_command',
+      status: 'running',
+      terminalOutputDelta: `${'x'.repeat(2_000)}\n`,
+    });
+  }
+  const capped = state.toolCalls[0].terminalOutput;
+  assert.ok(capped.length <= 80_000, `terminal output grew to ${capped.length}`);
+  assert.match(capped, /streaming output trimmed to latest 80000 chars/);
+  assert.ok(capped.endsWith(`${'x'.repeat(2_000)}\n`), 'the newest output must survive the trim');
+});
+
 test('agent events record a replayable run lifecycle and streamed tool input', () => {
   let state = createAgentEventState();
   const apply = (event) => {

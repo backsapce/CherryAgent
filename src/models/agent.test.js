@@ -269,6 +269,37 @@ test('managed commands and waits ride the multiplexed connection', async () => {
   }
 });
 
+test('waitCommand streams every incremental job push to onUpdate while it keeps waiting', async () => {
+  AgentServerMock.reset({
+    ...defaultWsHandlers(),
+    'job.subscribe': (payload, server) => {
+      const pushes = [
+        { job_id: payload.job_id, status: 'running', log: 'epoch 1\n', logCursor: 0, nextCursor: 8, hasMore: false },
+        { job_id: payload.job_id, status: 'running', log: 'epoch 2\n', logCursor: 8, nextCursor: 16, hasMore: false },
+        { job_id: payload.job_id, status: 'completed', exit_code: 0, log: 'done\n', logCursor: 16, nextCursor: 21, hasMore: false },
+      ];
+      for (const push of pushes) server.push('job.update', payload.sub, push);
+      return { subscribed: true };
+    },
+  });
+  const restore = installBrowserMocks(AgentServerMock, async () => { throw new Error('no http'); });
+
+  try {
+    const updates = [];
+    const result = await waitCommand('job-stream', 'https://sandbox.example', {
+      cursor: 0,
+      waitMs: 5_000,
+      onUpdate: (snapshot) => updates.push(snapshot.log),
+    });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.log, 'epoch 1\nepoch 2\ndone\n');
+    // Each push carries only its own segment, never the cumulative log.
+    assert.deepEqual(updates, ['epoch 1\n', 'epoch 2\n', 'done\n']);
+  } finally {
+    restore();
+  }
+});
+
 test('waitCommand returns the newest snapshot when the wait budget elapses', async () => {
   AgentServerMock.reset({
     ...defaultWsHandlers(),

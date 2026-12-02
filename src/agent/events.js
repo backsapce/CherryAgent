@@ -1,4 +1,5 @@
 import { consumeTaggedReasoning, createTaggedReasoningParser } from './reasoningTags.js';
+import { appendStreamingOutput } from './streamingOutput.js';
 
 /**
  * Versioned event contract for an agent run.
@@ -130,11 +131,19 @@ export function applyAgentEvent(state, event) {
       return withTool(next, event, { inputComplete: true });
     case 'tool-call':
       return registerToolCall(next, event);
-    case 'tool-status':
+    case 'tool-status': {
+      // Job tools publish incremental log segments: append them to the
+      // terminal text the way the producer does, so live and replayed runs
+      // rebuild the same output without one cumulative blob per line.
+      const terminalOutputDelta = event.terminalOutputDelta;
+      const existing = findTool(next, event);
       return withTool(next, event, {
         status: event.status || 'running',
         ...(event.output !== undefined ? { result: String(event.output) } : {}),
         ...(event.terminalOutput !== undefined ? { terminalOutput: String(event.terminalOutput) } : {}),
+        ...(terminalOutputDelta !== undefined
+          ? { terminalOutput: appendStreamingOutput(existing?.terminalOutput, String(terminalOutputDelta), 'terminal') }
+          : {}),
         ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
         ...(event.platform !== undefined ? { platform: event.platform } : {}),
         ...(event.shell !== undefined ? { shell: event.shell } : {}),
@@ -143,6 +152,7 @@ export function applyAgentEvent(state, event) {
         ...(event.waitBudgetSeconds !== undefined ? { waitBudgetSeconds: event.waitBudgetSeconds } : {}),
         ...(event.summary !== undefined ? { summary: event.summary } : {}),
       });
+    }
     case 'tool-result':
       return withTool(next, event, {
         status: event.status || 'completed',

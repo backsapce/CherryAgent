@@ -353,13 +353,42 @@ export function createCommandJobManager({
    * untilTerminal the waiter ignores log output and returns only on a
    * terminal status, the timer, or abort, so a chatty job cannot cut a
    * wait_command short; the log accumulates and is read at the end.
+   *
+   * onLog(optional) receives each unread log segment as it arrives while an
+   * until-terminal wait keeps blocking, so a caller can stream output to its
+   * own observers without shortening the wait. Segments start at streamCursor
+   * (default: cursor, so output that already exists is delivered too) and
+   * never overlap; the returned snapshot still carries the whole log from
+   * cursor. A caller that restarts the wait in slices advances streamCursor
+   * to the last delivered nextCursor so nothing is streamed twice.
    */
-  const wait = async (id, { cursor = 0, waitMs = 30_000, signal, untilTerminal = false } = {}) => {
+  const wait = async (id, {
+    cursor = 0, streamCursor = cursor, waitMs = 30_000, signal, untilTerminal = false, onLog,
+  } = {}) => {
     const initial = get(id, cursor);
     if (!initial) return null;
     const settled = () => TERMINAL_STATUSES.has(jobs.get(id)?.status);
     if (settled() || (!untilTerminal && initial.nextCursor > initial.logCursor) || waitMs <= 0) return initial;
     if (signal?.aborted) throw abortError();
+
+    let streamedCursor = Number.isFinite(streamCursor) ? streamCursor : cursor;
+    const pushLog = () => {
+      if (typeof onLog !== 'function') return;
+      try {
+        // A burst larger than one read cap leaves more bytes behind: drain a
+        // bounded number of segments so the stream catches up in one wake.
+        for (let reads = 0; reads < 8; reads += 1) {
+          const segment = get(id, streamedCursor);
+          if (!segment || segment.nextCursor <= streamedCursor) return;
+          streamedCursor = segment.nextCursor;
+          onLog(segment);
+          if (!segment.hasMore) return;
+        }
+      } catch {
+        // Streaming is a progress side channel; it must never break the wait.
+      }
+    };
+    if (untilTerminal) pushLog();
 
     await new Promise((resolve, reject) => {
       let timer;
@@ -381,8 +410,12 @@ export function createCommandJobManager({
       };
       const wake = () => {
         // Log appends notify too; an until-terminal wait keeps sleeping until
-        // the job actually settles or its budget runs out.
-        if (untilTerminal && !settled()) return;
+        // the job actually settles or its budget runs out, forwarding each new
+        // log segment on the way so observers can stream it.
+        if (untilTerminal && !settled()) {
+          pushLog();
+          return;
+        }
         finish();
       };
       if (!waiters.has(id)) waiters.set(id, new Set());

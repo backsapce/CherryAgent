@@ -258,6 +258,44 @@ test('an until-terminal wait sleeps through log output and still wakes on comple
   assert.equal(state.nextCursor, 13);
 });
 
+test('an until-terminal wait streams log segments without ending the wait', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  const segments = [];
+  const waiting = manager.wait(job.job_id, {
+    cursor: 0,
+    waitMs: 200,
+    untilTerminal: true,
+    onLog: (segment) => segments.push(segment.log),
+  });
+  handles[0].stdout('first\n');
+  handles[0].stderr('second\n');
+  assert.equal(await outcome(waiting), 'pending');
+  handles[0].finish({ code: 0, status: 'exited' });
+  const state = await waiting;
+  assert.equal(state.status, 'completed');
+  assert.equal(state.log, 'first\nsecond\n');
+  // Each notification delivered only the bytes after the previous segment.
+  assert.deepEqual(segments, ['first\n', 'second\n']);
+});
+
+test('an until-terminal wait streams output that already exists at its cursor', { timeout: 3_000 }, async (t) => {
+  const { handles, manager } = createControlledJobs(t);
+  const job = manager.start('example');
+  handles[0].stdout('already here\n');
+  const segments = [];
+  const waiting = manager.wait(job.job_id, {
+    cursor: 0,
+    waitMs: 100,
+    untilTerminal: true,
+    onLog: (segment) => segments.push(segment.log),
+  });
+  assert.equal(await outcome(waiting, 40), 'pending');
+  const state = await waiting;
+  assert.equal(state.status, 'running');
+  assert.deepEqual(segments, ['already here\n']);
+});
+
 test('an until-terminal wait stops at its budget even when the job keeps logging', { timeout: 3_000 }, async (t) => {
   const { handles, manager } = createControlledJobs(t);
   const job = manager.start('example');

@@ -1204,6 +1204,10 @@ async function waitCommandInSlices(waitCommand, input, context) {
   context?.onToolUpdate?.({ waitBudgetSeconds: Math.round(budgetMs / 1000) });
   let waitedMs = 0;
   let result = null;
+  // Slices all read from the original cursor so the final result carries the
+  // whole log, but each one streams only the bytes the previous slice did not
+  // deliver yet.
+  let streamCursor = cursor;
   while (waitedMs < budgetMs) {
     const sliceMs = Math.min(SANDBOX_WAIT_SLICE_MS, budgetMs - waitedMs);
     // untilTerminal makes every slice block for its full length unless the
@@ -1211,9 +1215,16 @@ async function waitCommandInSlices(waitCommand, input, context) {
     // on completion, the budget, or abort. The slice boundary exists purely
     // to emit the progress event below (idle watchdog + UI countdown); each
     // slice re-reads from the original cursor so the final result carries the
-    // whole log since it.
+    // whole log since it. New log segments are forwarded as they arrive so a
+    // replayed UI can stream the job output instead of waiting for the end.
     result = await waitCommand(jobId, {
-      cursor, waitMs: sliceMs, signal: context?.signal, untilTerminal: true,
+      cursor, streamCursor, waitMs: sliceMs, signal: context?.signal, untilTerminal: true,
+      onLog: (segment) => {
+        if (Number.isFinite(segment?.nextCursor)) streamCursor = segment.nextCursor;
+        if (typeof segment?.log === 'string' && segment.log) {
+          context?.onToolUpdate?.({ terminalOutputDelta: segment.log });
+        }
+      },
     });
     if (!result || typeof result !== 'object') return result;
     if (WAIT_TERMINAL_STATUSES.has(result.status)) return result;

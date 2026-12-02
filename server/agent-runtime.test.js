@@ -444,6 +444,55 @@ test('sandbox wait_command keeps waiting through new logs until the job settles'
   assert.equal(result.wait, undefined);
 });
 
+test('sandbox wait_command forwards streamed job logs without repeating them across slices', async () => {
+  const streamCursors = [];
+  const updates = [];
+  const dispatch = createRuntimeToolDispatcher({
+    execCommand: async () => ({ stdout: '', stderr: '', code: 0 }),
+    waitCommand: async (id, options) => {
+      streamCursors.push(options.streamCursor);
+      // A real until-terminal wait forwards each new log segment through
+      // onLog while it keeps blocking for the slice budget.
+      options.onLog?.({
+        job_id: id,
+        status: 'running',
+        log: `tick ${streamCursors.length}\n`,
+        logCursor: options.streamCursor,
+        nextCursor: options.streamCursor + 7,
+        hasMore: false,
+      });
+      return {
+        job_id: id,
+        status: 'running',
+        log: '',
+        logCursor: options.cursor,
+        nextCursor: options.cursor,
+        logSize: options.cursor,
+      };
+    },
+    listFiles: async () => [],
+    readFile: async () => '',
+    writeFile: async () => {},
+  });
+
+  const result = JSON.parse(await dispatch('wait_command', {
+    job_id: 'job-live', cursor: 0, wait_seconds: 50,
+  }, { onToolUpdate: (update) => updates.push(update) }));
+
+  assert.equal(result.status, 'running');
+  // Every slice re-reads the log from the requested cursor, but streaming
+  // resumes where the previous slice stopped so the UI sees each byte once.
+  assert.deepEqual(streamCursors, [0, 7, 14]);
+  assert.deepEqual(updates, [
+    { waitBudgetSeconds: 50 },
+    { terminalOutputDelta: 'tick 1\n' },
+    { waitedSeconds: 20, remainingSeconds: 30 },
+    { terminalOutputDelta: 'tick 2\n' },
+    { waitedSeconds: 40, remainingSeconds: 10 },
+    { terminalOutputDelta: 'tick 3\n' },
+  ]);
+});
+
 test('sandbox wait_command spends its whole budget on a job that only logs', async () => {
   const calls = [];
   const updates = [];
