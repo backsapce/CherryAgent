@@ -21,6 +21,9 @@ test('provider options use the native effort shape', () => {
   assert.deepEqual(reasoningProviderOptions('openrouter', 'low'), { openrouter: { reasoning: { effort: 'low' } } });
 });
 
+const ASTRA_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const astraInfo = { reasoning: true, reasoning_options: [{ type: 'effort', values: ASTRA_EFFORTS }] };
+
 /** Responses-API shaped generate result with a single assistant text message. */
 function responsesGeneratePayload(model) {
   return {
@@ -70,6 +73,29 @@ test('model factory passes configured effort and summary request to the Response
   });
   assert.ok(request.url.endsWith('/responses'), `expected /responses, got ${request.url}`);
   assert.deepEqual(request.body.reasoning, { effort: 'high', summary: 'auto' });
+});
+
+test('all five GPT-6 Astra efforts reach the official Responses API', async () => {
+  const model = 'gpt-6-astra';
+  const catalog = { openai: { models: { [model]: astraInfo } } };
+  for (const reasoningEffort of ASTRA_EFFORTS) {
+    const request = await stubFetchAndGenerate({
+      catalog,
+      config: { provider: 'openai', apiKey: 'test', model, reasoningEffort },
+    });
+    assert.ok(request.url.endsWith('/responses'));
+    assert.deepEqual(request.body.reasoning, { effort: reasoningEffort, summary: 'auto' });
+  }
+});
+
+test('custom Responses forwards max for a private alias absent from the catalog', async () => {
+  const baseUrl = 'https://gateway.example/v1/responses';
+  const request = await stubFetchAndGenerate({
+    catalog: {},
+    config: { provider: 'custom-openai', apiKey: 'test', model: 'private-alias', reasoningEffort: 'max', baseUrl },
+  });
+  assert.equal(request.url, baseUrl);
+  assert.deepEqual(request.body.reasoning, { effort: 'max', summary: 'auto' });
 });
 
 test('reasoning summaries are requested for reasoning models without a configured effort', async () => {
@@ -162,6 +188,32 @@ test('chat models without an applicable effort skip the catalog', async (t) => {
   assert.equal(fetch.mock.callCount(), 3);
 });
 
+test('OpenRouter and custom Chat Completions pass max in their native request shapes', async (t) => {
+  resetReasoningCatalog();
+  t.after(resetReasoningCatalog);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('models.dev')) {
+      return Response.json({
+        openai: { models: { 'gpt-6-astra': astraInfo } },
+        openrouter: { models: { 'openai/gpt-6-astra': astraInfo } },
+      });
+    }
+    assert.ok(String(url).endsWith('/chat/completions'));
+    requests.push(JSON.parse(init.body));
+    return Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] });
+  });
+  for (const [provider, model] of [['openrouter', 'openai/gpt-6-astra'], ['custom-openai', 'gpt-6-astra']]) {
+    const languageModel = await createLanguageModel({
+      provider, model, apiKey: 'test', baseUrl: 'https://proxy.example/v1', reasoningEffort: 'max',
+    });
+    await languageModel.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }] });
+  }
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].reasoning, { effort: 'max' });
+  assert.equal(requests[1].reasoning_effort, 'max');
+});
+
 test('summary provider options only apply to the OpenAI provider', () => {
   assert.deepEqual(summaryProviderOptions('openai'), { openai: { reasoningSummary: 'auto', forceReasoning: true } });
   assert.deepEqual(summaryProviderOptions('openrouter'), {});
@@ -169,6 +221,8 @@ test('summary provider options only apply to the OpenAI provider', () => {
 });
 
 test('reasoning levels come from models.dev reasoning_options when available', () => {
+  assert.deepEqual(reasoningLevels('openai', 'gpt-6-astra', astraInfo), ASTRA_EFFORTS);
+  assert.deepEqual(reasoningLevels('openai', 'gpt-6-astra', astraInfo, { api: 'chat' }), ['low', 'medium', 'high', 'xhigh']);
   const gpt52 = { reasoning: true, reasoning_options: [{ type: 'effort', values: ['none', 'low', 'medium', 'high', 'xhigh'] }] };
   assert.deepEqual(reasoningLevels('openai', 'gpt-5.2', gpt52), ['none', 'low', 'medium', 'high', 'xhigh']);
   const opus = { reasoning: true, reasoning_options: [{ type: 'effort', values: ['max', 'low', 'xhigh', 'high', 'medium'] }] };
@@ -181,6 +235,8 @@ test('catalog effort values are filtered per provider and unknown values are dro
   // google's thinkingLevel cannot carry none/xhigh
   const odd = { reasoning: true, reasoning_options: [{ type: 'effort', values: ['none', 'low', 'high', 'xhigh', 'dynamic'] }] };
   assert.deepEqual(reasoningLevels('gemini', 'gemini-3-pro-preview', odd), ['low', 'high']);
+  const maxOnly = { reasoning: true, reasoning_options: [{ type: 'effort', values: ['max'] }] };
+  assert.deepEqual(reasoningLevels('openai', 'proxy-model', maxOnly, { api: 'chat' }), []);
   // budget-only entries still expose no effort menu
   assert.deepEqual(reasoningLevels('anthropic', 'claude-sonnet-4-5', { reasoning: true, reasoning_options: [{ type: 'budget_tokens', min: 1024 }] }), []);
   // non-reasoning models stay hidden even with stray options

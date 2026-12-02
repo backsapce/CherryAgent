@@ -3,8 +3,7 @@ import Select from '../Select/Select';
 import { useEffect, useState } from 'react';
 import { useI18n } from '../../i18n/context';
 import config from '../../config/config';
-import { resolveReasoningLevels } from '../../models/reasoning';
-import { resolveCustomOpenAiEndpoint } from '../../models/providers/custom-openai';
+import { reasoningApi, resolveReasoningLevels } from '../../models/reasoning';
 
 export default function ReasoningSelect({ profile, onChange, defaultSetting = false }) {
   const { t } = useI18n();
@@ -14,16 +13,17 @@ export default function ReasoningSelect({ profile, onChange, defaultSetting = fa
   const [error, setError] = useState('');
   const provider = profile?.provider;
   const model = profile?.model;
-  const allowUnknown = provider === 'custom-openai' && resolveCustomOpenAiEndpoint(profile.baseUrl)?.api === 'responses';
+  const api = reasoningApi(provider, profile?.baseUrl);
+  const allowUnknown = provider === 'custom-openai' && api === 'responses';
   useEffect(() => {
     if (!provider || !model) return;
     let cancelled = false;
-    resolveReasoningLevels(provider, model, { allowUnknown }).then((levels) => {
-      if (!cancelled) setCapability({ provider, model, allowUnknown, levels });
+    resolveReasoningLevels(provider, model, { allowUnknown, api }).then((levels) => {
+      if (!cancelled) setCapability({ provider, model, api, levels });
     });
     return () => { cancelled = true; };
-  }, [provider, model, allowUnknown]);
-  const levels = capability?.provider === provider && capability?.model === model && capability?.allowUnknown === allowUnknown
+  }, [provider, model, allowUnknown, api]);
+  const levels = capability?.provider === provider && capability?.model === model && capability?.api === api
     ? capability.levels : [];
   if (!levels.length) return null;
   const configuredValue = defaultSetting ? defaultEffort : profile?.reasoningEffort || '';

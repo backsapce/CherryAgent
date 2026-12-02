@@ -1,4 +1,5 @@
 import { loadModelsDevCatalog } from './modelsDevCatalog.js';
+import { resolveCustomOpenAiEndpoint } from './providers/custom-openai.js';
 
 export { resetModelsDevCatalog as resetReasoningCatalog } from './modelsDevCatalog.js';
 
@@ -7,16 +8,34 @@ export const REASONING_EFFORTS = ['low', 'medium', 'high'];
 // Canonical order of every reasoning-effort value models.dev reports today.
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
-// Effort values each request path can actually carry. Shaped by the AI SDK
-// provider option schemas: anthropic accepts low..max, google thinkingLevel
-// accepts minimal..high, OpenAI-compatible payloads accept none..xhigh.
+// Effort values each request path can carry; model support is checked separately.
+// The installed OpenAI SDK accepts any string for Responses but still validates
+// Chat Completions against an enum that stops at xhigh.
 const PROVIDER_EFFORTS = {
   anthropic: ['low', 'medium', 'high', 'xhigh', 'max'],
   gemini: ['minimal', 'low', 'medium', 'high'],
-  openai: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-  openrouter: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-  'custom-openai': ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  openai: EFFORT_ORDER,
+  openrouter: EFFORT_ORDER,
+  'custom-openai': EFFORT_ORDER,
 };
+
+// Hosted OpenAI uses Responses for reasoning summaries. OpenAI proxies keep
+// Chat Completions unless configured as a custom endpoint ending in /responses.
+export function reasoningApi(provider, baseUrl) {
+  if (provider === 'custom-openai') return resolveCustomOpenAiEndpoint(baseUrl)?.api ?? 'chat';
+  if (provider !== 'openai') return 'chat';
+  if (!baseUrl) return 'responses';
+  try {
+    return new URL(baseUrl).hostname === 'api.openai.com' ? 'responses' : 'chat';
+  } catch {
+    return 'chat';
+  }
+}
+
+function providerEfforts(provider, api) {
+  if (provider === 'openai' && api === 'chat') return EFFORT_ORDER.filter((effort) => effort !== 'max');
+  return PROVIDER_EFFORTS[provider] || [];
+}
 
 export const normalizeReasoningEffort = (value) => EFFORT_ORDER.includes(value) ? value : null;
 
@@ -28,14 +47,13 @@ function effortValuesFromInfo(info) {
   return [...new Set(values.map((value) => String(value)))].filter((value) => EFFORT_ORDER.includes(value));
 }
 
-export function reasoningLevels(provider, model, info) {
+export function reasoningLevels(provider, model, info, { api } = {}) {
   if (info?.reasoning === false) return [];
   // models.dev carries per-model effort lists (e.g. gpt-5.2: none..xhigh,
   // claude-opus-4-8: low..max); prefer them over hardcoded heuristics.
-  const supported = PROVIDER_EFFORTS[provider] || [];
+  const supported = providerEfforts(provider, api);
   const catalogValues = effortValuesFromInfo(info);
-  const catalogLevels = EFFORT_ORDER.filter((effort) => supported.includes(effort) && catalogValues.includes(effort));
-  if (catalogLevels.length) return catalogLevels;
+  if (catalogValues.length) return supported.filter((effort) => catalogValues.includes(effort));
   // Fallback for models without effort metadata in the catalog.
   if (!info?.reasoning) return [];
   if (provider === 'anthropic') {
@@ -49,9 +67,9 @@ export function reasoningLevels(provider, model, info) {
   return [];
 }
 
-export async function resolveReasoningLevels(provider, model, { allowUnknown = false } = {}) {
-  const supported = PROVIDER_EFFORTS[provider];
-  if (!supported?.length) return [];
+export async function resolveReasoningLevels(provider, model, { allowUnknown = false, api } = {}) {
+  const supported = providerEfforts(provider, api);
+  if (!supported.length) return [];
   // Private gateway aliases need an opt-in effort picker even without
   // catalog metadata. With no selected effort, the request stays automatic.
   const fallback = allowUnknown ? supported : [];
@@ -64,12 +82,12 @@ export async function resolveReasoningLevels(provider, model, { allowUnknown = f
       const bare = id.includes('/') ? id.slice(id.indexOf('/') + 1) : id;
       info = Object.values(data).map((entry) => entry.models?.[id] || entry.models?.[bare]).find(Boolean);
     }
-    return info ? reasoningLevels(provider, id, info) : fallback;
+    return info ? reasoningLevels(provider, id, info, { api }) : fallback;
   } catch { return fallback; }
 }
 
-export function reasoningProviderOptions(provider, effort) {
-  if (!PROVIDER_EFFORTS[provider]?.includes(effort)) return {};
+export function reasoningProviderOptions(provider, effort, { api } = {}) {
+  if (!providerEfforts(provider, api).includes(effort)) return {};
   if (provider === 'anthropic') return { anthropic: { thinking: { type: 'adaptive' }, effort } };
   if (provider === 'gemini') return { google: { thinkingConfig: { thinkingLevel: effort, includeThoughts: true } } };
   if (provider === 'openrouter') return { openrouter: { reasoning: { effort } } };

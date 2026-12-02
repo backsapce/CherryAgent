@@ -4,6 +4,7 @@ import { resolveCustomOpenAiEndpoint } from './providers/custom-openai.js';
 import {
   resolveReasoningLevels,
   reasoningProviderOptions,
+  reasoningApi,
   summaryProviderOptions,
 } from './reasoning.js';
 /**
@@ -32,13 +33,14 @@ const DEFAULT_BASE_URLS = {
 export async function createLanguageModel(config = {}) {
   config = { ...config };
   const endpoint = config.provider === 'custom-openai' ? resolveCustomOpenAiEndpoint(config.baseUrl) : null;
-  const customResponses = endpoint?.api === 'responses';
-  const model = await createBaseLanguageModel(config, endpoint);
+  const api = endpoint?.api ?? reasoningApi(config.provider, config.baseUrl);
+  const customResponses = config.provider === 'custom-openai' && api === 'responses';
+  const model = await createBaseLanguageModel(config, endpoint, api);
   const effort = config.reasoningEffort;
   const optionProvider = customResponses ? 'openai' : config.provider;
-  const effortOptions = reasoningProviderOptions(optionProvider, effort);
+  const effortOptions = reasoningProviderOptions(optionProvider, effort, { api });
   const wantsEffort = Object.keys(effortOptions).length > 0;
-  const wantsSummary = customResponses || (config.provider === 'openai' && isOfficialOpenAiEndpoint(config.baseUrl));
+  const wantsSummary = api === 'responses';
   if (!wantsEffort && !wantsSummary) return model;
   let levelsPromise;
   return wrapLanguageModel({ model, middleware: {
@@ -48,6 +50,7 @@ export async function createLanguageModel(config = {}) {
       // Keep the fallback for this model instance, too: each step should not
       // wait for another request to an unavailable catalog.
       const levels = await (levelsPromise ||= resolveReasoningLevels(config.provider, config.model, {
+        api,
         allowUnknown: customResponses && wantsEffort,
       }));
       const sources = [
@@ -114,22 +117,7 @@ async function streamCustomResponses({ model, params }) {
   };
 }
 
-/**
- * Hosted OpenAI reasoning models (gpt-5.x, gpt-sol, o-series) never expose
- * their chain of thought through Chat Completions; only the Responses API
- * streams reasoning summaries. Custom base URLs usually point at chat-only
- * proxies, so they keep the Chat Completions protocol.
- */
-function isOfficialOpenAiEndpoint(baseUrl) {
-  if (!baseUrl) return true;
-  try {
-    return new URL(baseUrl).hostname === 'api.openai.com';
-  } catch {
-    return false;
-  }
-}
-
-async function createBaseLanguageModel(config, endpoint) {
+async function createBaseLanguageModel(config, endpoint, api) {
   const provider = config.provider;
   const apiKey = config.apiKey;
   const model = config.model;
@@ -142,7 +130,7 @@ async function createBaseLanguageModel(config, endpoint) {
   switch (provider) {
     case 'openai': {
       const openai = (await import('@ai-sdk/openai')).createOpenAI({ apiKey, ...(baseUrl ? { baseURL: baseUrl } : {}) });
-      return isOfficialOpenAiEndpoint(baseUrl) ? openai.responses(model) : openai.chat(model);
+      return api === 'responses' ? openai.responses(model) : openai.chat(model);
     }
     case 'anthropic':
       return (await import('@ai-sdk/anthropic')).createAnthropic({
