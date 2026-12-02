@@ -17,7 +17,11 @@
   border-radius: 12px;
   width: 760px;
   max-width: 92vw;
-  height: 520px;
+  /* Height follows the sidebar (header + every nav entry) so the last entries
+     are never clipped by the panel's overflow, capped at 85vh. The min never
+     exceeds the cap, so short viewports stay inside 85vh and the nav scrolls. */
+  height: auto;
+  min-height: min(520px, 85vh);
   max-height: 85vh;
   overflow: hidden;
   box-shadow: var(--shadow-popover);
@@ -79,6 +83,10 @@
 .settings-nav {
   padding: 10px;
   flex: 1;
+  /* Let the nav shrink below its content (flex items default to a content
+     minimum) and scroll once the panel hits its max-height. */
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .settings-nav-item {
@@ -114,6 +122,11 @@
   flex: 1;
   overflow-y: auto;
   padding: 26px;
+  /* Size containment keeps this pane from contributing to the panel's auto
+     height: the sidebar alone decides the panel height and this pane is
+     stretched to fill it and scrolls. Otherwise every tab switch would resize
+     the whole dialog to that tab's content. */
+  contain: size;
 }
 
 .settings-section h3 {
@@ -1632,6 +1645,7 @@
     width: 100vw;
     max-width: 100vw;
     height: 100dvh;
+    min-height: 0;
     max-height: 100dvh;
     border-radius: 0;
     border: none;
