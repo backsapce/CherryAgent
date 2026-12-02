@@ -28,8 +28,10 @@ import {
   readText,
   readPathBytes,
   readPathText,
+  pathFileExists,
   saveSessions,
   validateSessionRecoveryJournal,
+  withDirectoryHandleCache,
   writeSessionRecoveryJournal,
   writePathBytes,
   writePathText,
@@ -68,12 +70,17 @@ class MemoryDirectoryHandle {
   }
 
   async getDirectoryHandle(name, options = {}) {
+    this.lookupCount = (this.lookupCount || 0) + 1;
     const existing = this.entries.get(name);
     if (existing) {
       if (existing.kind !== 'directory') throw new Error(`${name} is not a directory`);
       return existing;
     }
-    if (!options.create) throw new Error(`Directory not found: ${name}`);
+    if (!options.create) {
+      const error = new Error(`Directory not found: ${name}`);
+      error.name = 'NotFoundError';
+      throw error;
+    }
     const directory = new MemoryDirectoryHandle();
     this.entries.set(name, directory);
     return directory;
@@ -103,6 +110,14 @@ class MemoryDirectoryHandle {
   async *[Symbol.asyncIterator]() {
     yield* this.entries;
   }
+}
+
+function countDirectoryLookups(directory) {
+  let count = directory.lookupCount || 0;
+  for (const entry of directory.entries.values()) {
+    if (entry.kind === 'directory') count += countDirectoryLookups(entry);
+  }
+  return count;
 }
 
 function useMemoryOpfs() {
@@ -162,6 +177,49 @@ test('ZIP import preserves nested binary bytes', async () => {
   await importFromZip(input);
 
   assert.deepEqual([...await readPathBytes('files/nested/blob.bin')], [...binary]);
+});
+
+test('pathFileExists resolves only handles and distinguishes files, directories, and gaps', async () => {
+  useMemoryOpfs();
+  await writePathText('files/nested/note.txt', 'x', { internal: true });
+  await writePathText('files/nested/deep.json', '{}', { internal: true });
+
+  assert.equal(await pathFileExists('files/nested/note.txt'), true);
+  assert.equal(await pathFileExists('files/nested/deep.json'), true);
+  assert.equal(await pathFileExists('files/nested'), false, 'a directory is not a file');
+  assert.equal(await pathFileExists('files/missing.txt'), false);
+  assert.equal(await pathFileExists('missing/dir/file.txt'), false, 'a missing parent is not a file');
+});
+
+test('directory handle cache skips repeated lookups inside a scope and is dropped on removal', async () => {
+  const root = useMemoryOpfs();
+  await writePathText('files/a/b.txt', 'x', { internal: true });
+  const appRoot = root.entries.get('cherry-agent');
+  const dirLookups = () => countDirectoryLookups(appRoot);
+
+  const before = dirLookups();
+  await readPathText('files/a/b.txt');
+  await readPathText('files/a/b.txt');
+  assert.equal(dirLookups() - before, 4, 'outside a scope every path lookup is live (2 per read)');
+
+  const scopedBefore = dirLookups();
+  await withDirectoryHandleCache(async () => {
+    await readPathText('files/a/b.txt');
+    await readPathText('files/a/b.txt');
+    await writePathText('files/a/c.txt', 'y', { internal: true });
+    await readPathText('files/a/c.txt');
+  });
+  assert.equal(dirLookups() - scopedBefore, 2, 'inside a scope each segment resolves once');
+
+  // Deleting a directory invalidates the cached handle: a directory created
+  // afterwards with the same name must be reached through a fresh handle.
+  await withDirectoryHandleCache(async () => {
+    await deletePath('files/a', { internal: true });
+    await writePathText('files/a/reborn.txt', 'z', { internal: true });
+    assert.equal(await readPathText('files/a/reborn.txt'), 'z');
+  });
+  assert.equal(await pathFileExists('files/a/b.txt'), false);
+  assert.equal(await pathFileExists('files/a/reborn.txt'), true);
 });
 
 test('non-recursive sync deletion never removes concurrent descendants', async () => {

@@ -142,12 +142,52 @@ export function notifyOpfsMutation(paths, type = 'write') {
   }
 }
 
+// Resolving a path through the File System Access API costs one IPC round
+// trip per path segment (plus two for the root), which dominates workloads
+// that touch thousands of paths in a row such as sync's scan and reconcile
+// loops on mobile. Inside a `withDirectoryHandleCache()` scope, directory
+// handles that were resolved or created are reused; every entry removal
+// clears the cache so a directory that is deleted and recreated is never
+// reached through a stale handle. Outside a scope every lookup stays live.
+const directoryHandleCache = new Map();
+let directoryHandleCacheDepth = 0;
+
+export async function withDirectoryHandleCache(operation) {
+  directoryHandleCacheDepth += 1;
+  try {
+    return await operation();
+  } finally {
+    directoryHandleCacheDepth -= 1;
+    if (directoryHandleCacheDepth === 0) directoryHandleCache.clear();
+  }
+}
+
+async function resolveDirectoryHandle(cacheKey, resolve) {
+  if (directoryHandleCacheDepth === 0) return resolve();
+  const cached = directoryHandleCache.get(cacheKey);
+  if (cached) return cached;
+  const handle = await resolve();
+  directoryHandleCache.set(cacheKey, handle);
+  return handle;
+}
+
+async function removeDirectoryEntry(dirHandle, name, options) {
+  try {
+    return await dirHandle.removeEntry(name, options);
+  } finally {
+    // Removals may invalidate any cached handle below (or at) this directory.
+    directoryHandleCache.clear();
+  }
+}
+
 /**
  * Get the root directory handle for the application.
  */
 export async function getRootDir() {
-  const root = await navigator.storage.getDirectory();
-  return root.getDirectoryHandle(ROOT_DIR, { create: true });
+  return resolveDirectoryHandle('', async () => {
+    const root = await navigator.storage.getDirectory();
+    return root.getDirectoryHandle(ROOT_DIR, { create: true });
+  });
 }
 
 /**
@@ -156,19 +196,40 @@ export async function getRootDir() {
  * @returns {Promise<FileSystemDirectoryHandle>}
  */
 export async function getDirectory(...pathParts) {
+  return resolveDirectoryPath(pathParts, { create: true });
+}
+
+async function getExistingDirectory(...pathParts) {
+  return resolveDirectoryPath(pathParts);
+}
+
+async function resolveDirectoryPath(pathParts, options = {}) {
   let dir = await getRootDir();
+  let cacheKey = '';
   for (const part of pathParts) {
-    dir = await dir.getDirectoryHandle(part, { create: true });
+    const parent = dir;
+    cacheKey = `${cacheKey}/${part}`;
+    dir = await resolveDirectoryHandle(cacheKey, () => parent.getDirectoryHandle(part, options));
   }
   return dir;
 }
 
-async function getExistingDirectory(...pathParts) {
-  let dir = await getRootDir();
-  for (const part of pathParts) {
-    dir = await dir.getDirectoryHandle(part);
+/**
+ * Whether a file exists at a path, without reading its content. Resolving
+ * only the handle keeps this at one round trip per path segment on mobile.
+ */
+export async function pathFileExists(localPath) {
+  const parts = pathParts(localPath);
+  const filename = parts.pop();
+  let dir;
+  try {
+    dir = parts.length > 0 ? await getExistingDirectory(...parts) : await getRootDir();
+    await dir.getFileHandle(filename);
+    return true;
+  } catch (error) {
+    if (isMissingFileSystemEntry(error) || isNotAFileError(error)) return false;
+    throw error;
   }
-  return dir;
 }
 
 /**
@@ -197,6 +258,11 @@ async function readJSON(dirHandle, filename) {
 function isMissingFileSystemEntry(error) {
   return error?.name === 'NotFoundError'
     || /(?:file|entry|directory) not found/i.test(String(error?.message || ''));
+}
+
+function isNotAFileError(error) {
+  return error?.name === 'TypeMismatchError'
+    || /(?:is not a file|not a file|is a directory)/i.test(String(error?.message || ''));
 }
 
 function isDirectoryNotEmptyError(error) {
@@ -322,7 +388,7 @@ export async function deletePath(localPath, options = {}) {
   if (!filename) return;
   try {
     const dir = parts.length > 0 ? await getExistingDirectory(...parts) : await getRootDir();
-    await dir.removeEntry(filename, { recursive: true });
+    await removeDirectoryEntry(dir, filename, { recursive: true });
     if (options.internal) invalidateSessionWriteSnapshot(normalizeLocalPath(localPath));
     else notifyOpfsMutation(localPath, 'delete');
     return true;
@@ -352,7 +418,7 @@ export async function deletePathNonRecursive(localPath, options = {}) {
   try {
     // Deliberately omit `recursive`: a concurrent file-to-directory change
     // with new descendants must never turn a sync deletion into data loss.
-    await dir.removeEntry(filename);
+    await removeDirectoryEntry(dir, filename);
     if (options.internal) invalidateSessionWriteSnapshot(normalizeLocalPath(localPath));
     else notifyOpfsMutation(localPath, 'delete');
     return true;
@@ -378,7 +444,7 @@ async function removeDirectoryTreeIfEmpty(parent, name) {
   try {
     // Deliberately omit `recursive`. If a writer creates a descendant after
     // the scan, OPFS rejects this removal instead of deleting new user data.
-    await parent.removeEntry(name);
+    await removeDirectoryEntry(parent, name);
     return true;
   } catch (error) {
     if (isMissingFileSystemEntry(error)) return true;
@@ -420,25 +486,24 @@ export async function listOpfsFiles(options = {}) {
   const files = [];
 
   async function walk(dir, prefix = '') {
-    const entries = await listEntries(dir);
     const fileTasks = [];
     const dirTasks = [];
-    for (const { name, kind } of entries) {
+    // Iterate the directory directly: the iterator already yields handles, so
+    // each file costs one getFile() round trip instead of a lookup plus one.
+    for await (const [name, handle] of dir) {
       const path = prefix ? `${prefix}/${name}` : name;
       if (!options.includeSync && isInternalSyncPath(path)) continue;
-      if (kind === 'directory') {
+      if (handle.kind === 'directory') {
         // Recurse subdirectories concurrently. Each branch pushes its own
         // results, so the only ordering guarantee is that a directory's
         // direct files precede its descendants' files; all callers consume
         // the list as a set, never depending on traversal order.
-        dirTasks.push((async () => {
-          await walk(await dir.getDirectoryHandle(name), path);
-        })());
+        dirTasks.push(walk(handle, path));
       } else {
         // getFile() returns a lazy File reference (metadata only, no content
         // buffered), so reading many files concurrently stays memory-safe.
         fileTasks.push((async () => {
-          const file = await (await dir.getFileHandle(name)).getFile();
+          const file = await handle.getFile();
           return { path, file, hash: options.hash ? await hashBlob(file) : null };
         })());
       }
@@ -661,7 +726,7 @@ export async function writeIncomingText(dirHandle, filename, content, localPath,
  */
 export async function deleteEntry(dirHandle, filename) {
   try {
-    await dirHandle.removeEntry(filename);
+    await removeDirectoryEntry(dirHandle, filename);
     return true;
   } catch (error) {
     if (isMissingFileSystemEntry(error)) return false;
@@ -1344,7 +1409,7 @@ export async function deleteSession(sessions, sessionId) {
 export async function clearAll() {
   const root = await navigator.storage.getDirectory();
   try {
-    await root.removeEntry(ROOT_DIR, { recursive: true });
+    await removeDirectoryEntry(root, ROOT_DIR, { recursive: true });
   } catch (error) {
     if (!isMissingFileSystemEntry(error)) throw error;
   }
@@ -2106,7 +2171,7 @@ export async function deleteFile(fileName, category, isDirectory = false) {
       ? await getDirectory(...category.split('/').filter(Boolean))
       : await getDirectory('files');
 
-  await dir.removeEntry(fileName, { recursive: isDirectory });
+  await removeDirectoryEntry(dir, fileName, { recursive: isDirectory });
   const localPath = category === 'root' || category === null
     ? fileName
     : category ? `${normalizeLocalPath(category)}/${fileName}` : `files/${fileName}`;
@@ -2188,7 +2253,7 @@ export async function moveFile(sourcePath, targetDirName, isDirectory = false) {
       const targetDir = await targetParent.getDirectoryHandle(sourceName, { create: true });
       targetCreated = true;
       await copyLocalDirectory(sourceDir, targetDir);
-      await sourceParent.removeEntry(sourceName, { recursive: true });
+      await removeDirectoryEntry(sourceParent, sourceName, { recursive: true });
       notifyOpfsMutation(safeSourcePath, 'delete');
       notifyOpfsMutation(targetPath, 'mkdir');
       return { success: true, message: 'Directory moved' };
@@ -2197,13 +2262,13 @@ export async function moveFile(sourcePath, targetDirName, isDirectory = false) {
     const file = await (await sourceParent.getFileHandle(sourceName)).getFile();
     await writeText(targetParent, sourceName, file, { internal: true });
     targetCreated = true;
-    await sourceParent.removeEntry(sourceName);
+    await removeDirectoryEntry(sourceParent, sourceName);
     notifyOpfsMutation(safeSourcePath, 'delete');
     notifyOpfsMutation(targetPath, 'write');
     return { success: true, message: 'File moved' };
   } catch (err) {
     if (targetCreated) {
-      try { await targetParent.removeEntry(sourceName, { recursive: true }); } catch { /* ignore cleanup */ }
+      try { await removeDirectoryEntry(targetParent, sourceName, { recursive: true }); } catch { /* ignore cleanup */ }
     }
     throw err;
   }

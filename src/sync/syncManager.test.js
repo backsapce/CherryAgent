@@ -76,6 +76,57 @@ test('mobile devices use a smaller request and payload working set', () => {
   }
 });
 
+test('weighted scheduler bounds in-flight weight, runs heaviest first, and keeps order', async () => {
+  const timeline = [];
+  let inFlight = 0;
+  let peak = 0;
+  let peakWeight = 0;
+  let weight = 0;
+  const items = [
+    { id: 'small-a', size: 3 },
+    { id: 'huge', size: 100 },
+    { id: 'small-b', size: 3 },
+    { id: 'small-c', size: 3 },
+  ];
+  const results = await mapWithConcurrency(items, async (item) => {
+    timeline.push(`start:${item.id}`);
+    inFlight += 1;
+    weight += item.size;
+    peak = Math.max(peak, inFlight);
+    peakWeight = Math.max(peakWeight, weight);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    timeline.push(`end:${item.id}`);
+    inFlight -= 1;
+    weight -= item.size;
+    return item.id;
+  }, 8, { weightOf: (item) => item.size, maxWeight: 100 });
+
+  // Results keep input order regardless of scheduling order.
+  assert.deepEqual(results, ['small-a', 'huge', 'small-b', 'small-c']);
+  // The item heavier than the whole budget runs alone and starts first so
+  // the remaining items can pack afterwards without a deadlock.
+  assert.equal(timeline[0], 'start:huge');
+  assert.equal(timeline[1], 'end:huge');
+  // The three small items (3 + 3 + 3 = 9 <= 100) share the window.
+  assert.ok(peak > 1, 'small items run concurrently');
+  assert.ok(peakWeight <= 100, 'combined in-flight weight never exceeds the budget');
+});
+
+test('weighted scheduler still finishes when no item fits alongside another', async () => {
+  const items = [{ size: 60 }, { size: 60 }, { size: 60 }];
+  let peakWeight = 0;
+  let weight = 0;
+  const results = await mapWithConcurrency(items, async (item) => {
+    weight += item.size;
+    peakWeight = Math.max(peakWeight, weight);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    weight -= item.size;
+    return item.size;
+  }, 4, { weightOf: (item) => item.size, maxWeight: 100 });
+  assert.deepEqual(results, [60, 60, 60]);
+  assert.equal(peakWeight, 60, 'items that cannot share the budget run one at a time');
+});
+
 test('transfer scheduler waits for started work after an error', async () => {
   let otherTransferFinished = false;
 

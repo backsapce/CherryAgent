@@ -6,10 +6,12 @@ import {
   deletePathNonRecursive,
   hashBlob,
   listOpfsFiles,
+  pathFileExists,
   readPathBlob,
   readPathBytes,
   readPathText,
   registerOpfsSyncHook,
+  withDirectoryHandleCache,
   writePathBlob,
   writePathBytes,
   writePathText,
@@ -67,6 +69,16 @@ const VERY_LARGE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_CONCURRENT_PAYLOAD_BYTES = 32 * 1024 * 1024;
 const CONSTRAINED_MAX_CONCURRENT_PAYLOAD_BYTES = 12 * 1024 * 1024;
 const CONSTRAINED_MAX_CONCURRENT_REQUESTS = 2;
+// Local-only work (hashing the scan, probing OPFS handles) is bound by CPU
+// cores and IPC latency rather than network memory pressure, so it gets its
+// own worker counts. Hashing still materializes each blob as an ArrayBuffer,
+// so a byte budget bounds how much is in flight at once; a file larger than
+// the budget is hashed alone while smaller files keep filling the other slots.
+const MAX_CONCURRENT_HASHES = 8;
+const CONSTRAINED_MAX_CONCURRENT_HASHES = 4;
+const MAX_CONCURRENT_HASH_BYTES = 48 * 1024 * 1024;
+const CONSTRAINED_MAX_CONCURRENT_HASH_BYTES = 20 * 1024 * 1024;
+const MAX_CONCURRENT_LOCAL_OPERATIONS = 8;
 const SHARD_ATTEMPT_ID_HEX_LENGTH = 16;
 
 let unsubscribeHook = null;
@@ -88,6 +100,7 @@ let activeProgress = null;
 const statusListeners = new Set();
 const backendNamespaceCache = new Map();
 const structuredBaseLegacyNamespaces = new Map();
+const structuredBasePathCache = new Map();
 const conditionalDeleteCapabilities = new Map();
 const persistedStateSnapshots = new WeakMap();
 let syncBackendFactory = createS3Backend;
@@ -119,12 +132,23 @@ function notifySyncStatus() {
 
 /**
  * Report run progress. `phase` is one of connect/scan/pull/push/commit; a null
- * `total` (or `totalBytes`) marks the phase indeterminate. The notification is
- * trailing-edge throttled and always reads the freshest state when it fires.
+ * `total` (or `totalBytes`) marks the phase indeterminate. Within a phase the
+ * notification is trailing-edge throttled and always reads the freshest state
+ * when it fires; a phase change is notified at once so a short phase is never
+ * coalesced away before the user (or a test) observes it.
  */
 function setSyncProgress(progress) {
+  const phaseChanged = progress?.phase !== activeProgress?.phase;
   activeProgress = progress ? { ...progress } : null;
   if (!activeProgress) {
+    notifySyncStatus();
+    return;
+  }
+  if (phaseChanged) {
+    if (progressNotifyTimerId != null) {
+      clearTimeout(progressNotifyTimerId);
+      progressNotifyTimerId = null;
+    }
     notifySyncStatus();
     return;
   }
@@ -214,6 +238,30 @@ function maxConcurrentRequestsForEntries(syncConfig = {}, entries = []) {
   return configured;
 }
 
+function hardwareCores() {
+  const cores = Number(globalThis.navigator?.hardwareConcurrency);
+  return Number.isFinite(cores) && cores > 0 ? Math.floor(cores) : 4;
+}
+
+function hashConcurrency() {
+  const cap = isConstrainedSyncDevice()
+    ? CONSTRAINED_MAX_CONCURRENT_HASHES
+    : MAX_CONCURRENT_HASHES;
+  return Math.min(cap, Math.max(2, hardwareCores()));
+}
+
+function hashByteBudget() {
+  return isConstrainedSyncDevice()
+    ? CONSTRAINED_MAX_CONCURRENT_HASH_BYTES
+    : MAX_CONCURRENT_HASH_BYTES;
+}
+
+// Worker count for OPFS-only probes (handle lookups, existence checks): these
+// are cheap IPC waits, so more of them can be in flight than network payloads.
+function localOperationConcurrency() {
+  return Math.min(MAX_CONCURRENT_LOCAL_OPERATIONS, Math.max(4, hardwareCores()));
+}
+
 function remoteTransferSize(entry = {}) {
   if (!entry.structured) {
     return entry.size == null ? VERY_LARGE_FILE_BYTES : (Number(entry.size) || 0);
@@ -249,20 +297,52 @@ function localTransferSize(path, entry = {}) {
   );
 }
 
-async function mapWithConcurrency(items, mapper, concurrency = DEFAULT_MAX_CONCURRENT_REQUESTS) {
+/**
+ * Run `mapper` over `items` with at most `concurrency` in flight. When
+ * `options.weightOf`/`options.maxWeight` are given, the combined weight of the
+ * in-flight items is bounded as well and the heaviest items start first so
+ * the budget packs tightly; an item heavier than the whole budget runs alone
+ * instead of blocking the queue forever. Results keep the input order.
+ */
+async function mapWithConcurrency(
+  items,
+  mapper,
+  concurrency = DEFAULT_MAX_CONCURRENT_REQUESTS,
+  options = {}
+) {
+  const { weightOf = null, maxWeight = Infinity } = options;
   const results = new Array(items.length);
+  // Largest-first scheduling; `nextIndex` walks this order.
+  const order = weightOf
+    ? items.map((_item, index) => index).sort((left, right) => (
+      (Number(weightOf(items[right])) || 0) - (Number(weightOf(items[left])) || 0)
+    ))
+    : items.map((_item, index) => index);
+  const weightOfItem = weightOf ? (item) => Number(weightOf(item)) || 0 : () => 0;
   let nextIndex = 0;
   let firstError = null;
+  let inFlightWeight = 0;
+  const waiters = [];
+  const releaseWaiter = () => waiters.shift()?.();
   const workerCount = Math.min(Math.max(1, concurrency), items.length);
 
   async function worker() {
-    while (!firstError && nextIndex < items.length) {
-      const index = nextIndex;
+    while (!firstError && nextIndex < order.length) {
+      const index = order[nextIndex];
+      const weight = Math.min(weightOfItem(items[index]), maxWeight);
+      if (inFlightWeight > 0 && inFlightWeight + weight > maxWeight) {
+        await new Promise((resolve) => waiters.push(resolve));
+        continue;
+      }
       nextIndex += 1;
+      inFlightWeight += weight;
       try {
         results[index] = await mapper(items[index], index);
       } catch (err) {
         firstError ||= err;
+      } finally {
+        inFlightWeight -= weight;
+        releaseWaiter();
       }
     }
   }
@@ -361,11 +441,21 @@ async function structuredBaseNamespace(syncConfig) {
   return namespaceDigest(syncBackendIdentity(syncConfig));
 }
 
+// SHA-256 of the path selects the base object; the digest is pure, so cache it
+// per path instead of hashing again on every read, write, delete and probe.
+async function structuredPathHash(path) {
+  let pathHash = structuredBasePathCache.get(path);
+  if (!pathHash) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(path)));
+    pathHash = toHex(new Uint8Array(digest));
+    structuredBasePathCache.set(path, pathHash);
+  }
+  return pathHash;
+}
+
 async function structuredBasePath(path, syncConfig) {
   const namespace = await structuredBaseNamespace(syncConfig);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(path)));
-  const pathHash = toHex(new Uint8Array(digest));
-  return `${STRUCTURED_BASE_DIR}/${namespace}/${pathHash}.bin`;
+  return `${STRUCTURED_BASE_DIR}/${namespace}/${await structuredPathHash(path)}.bin`;
 }
 
 async function structuredBaseCandidatePaths(path, syncConfig) {
@@ -374,12 +464,30 @@ async function structuredBaseCandidatePaths(path, syncConfig) {
     await structuredBaseNamespace(syncConfig),
     ...(structuredBaseLegacyNamespaces.get(backendId) || []),
   ]);
-  const pathDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(path)));
-  const pathHash = toHex(new Uint8Array(pathDigest));
+  const pathHash = await structuredPathHash(path);
   return [...namespaces].flatMap((namespace) => [
     `${STRUCTURED_BASE_DIR}/${namespace}/${pathHash}.bin`,
     `${STRUCTURED_BASE_DIR}/${namespace}/${encodePath(path)}.bin`,
   ]);
+}
+
+/**
+ * Which of `paths` already have a structured sync base on disk. Probing only
+ * resolves file handles (no content read) and runs the lookups concurrently:
+ * done one path at a time inside the pull loop, each JSON/YAML file costs a
+ * multi-round-trip OPFS walk on mobile and the scan sits at 100% meanwhile.
+ */
+async function collectStructuredBasePresence(paths, syncConfig) {
+  const present = new Set();
+  await mapWithConcurrency(paths, async (path) => {
+    for (const basePath of await structuredBaseCandidatePaths(path, syncConfig)) {
+      if (await pathFileExists(basePath)) {
+        present.add(path);
+        return;
+      }
+    }
+  }, localOperationConcurrency());
+  return present;
 }
 
 function isSafeSyncPath(path) {
@@ -1261,7 +1369,9 @@ function canReuseLocalHash(entry, previous) {
   );
 }
 
-async function localFileMap(state = { files: {} }, syncConfig = {}, onProgress = null) {
+// `_syncConfig` is kept in the signature for call-site symmetry with the
+// transfer phases; hashing concurrency now depends on the device only.
+async function localFileMap(state = { files: {} }, _syncConfig = {}, onProgress = null) {
   const entries = await listOpfsFiles({ hash: false, includeBlob: true });
   const oversized = entries.find((entry) => Number(entry.size) > MAX_REMOTE_PAYLOAD_BYTES);
   if (oversized) {
@@ -1270,6 +1380,9 @@ async function localFileMap(state = { files: {} }, syncConfig = {}, onProgress =
   const totalBytes = entries.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
   let done = 0;
   let doneBytes = 0;
+  // Unchanged files reuse their cached hash; only the rest are read and
+  // digested, bounded by CPU cores and an in-flight byte budget rather than
+  // the network transfer limits (which would serialize behind one large file).
   const hydrated = await mapWithConcurrency(entries, async (entry) => {
     const previous = state.files?.[entry.path];
     const result = {
@@ -1282,8 +1395,26 @@ async function localFileMap(state = { files: {} }, syncConfig = {}, onProgress =
     doneBytes += Number(entry.size) || 0;
     onProgress?.(done, entries.length, doneBytes, totalBytes);
     return result;
-  }, maxConcurrentRequestsForEntries(syncConfig, entries));
+  }, hashConcurrency(), {
+    weightOf: (entry) => canReuseLocalHash(entry, state.files?.[entry.path])
+      ? 0
+      : (Number(entry.size) || 0),
+    maxWeight: hashByteBudget(),
+  });
   return new Map(hydrated.map((entry) => [entry.path, entry]));
+}
+
+/**
+ * The scan enumerated every non-sync path moments ago, so a path missing from
+ * it does not exist. Only re-read from OPFS when sync state remembers the
+ * path: there an unexpected absence may be a mid-scan edit worth confirming,
+ * whereas probing every remote-only path costs a directory walk per file.
+ */
+async function resolveLocalEntry(local, path, stateFiles) {
+  const scanned = local.get(path);
+  if (scanned) return scanned;
+  if (!stateFiles?.[path]) return null;
+  return (await currentLocalEntry(path)) || null;
 }
 
 async function currentLocalEntry(path) {
@@ -3561,12 +3692,16 @@ async function pullInternal(syncConfig, runtime = {}) {
   const state = runtime.state || await loadState(syncConfig);
   const remote = runtime.remote || await loadRemoteManifest(backend, syncConfig, state);
   const manifest = remote.manifest;
-  setSyncProgress({ phase: 'scan', done: 0, total: null });
-  const local = runtime.local || await localFileMap(
-    state,
-    syncConfig,
-    (done, total, doneBytes, totalBytes) => setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes })
-  );
+  let local = runtime.local;
+  if (!local) {
+    setSyncProgress({ phase: 'scan', done: 0, total: null });
+    local = await localFileMap(
+      state,
+      syncConfig,
+      (done, total, doneBytes, totalBytes) => setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes })
+    );
+    setSyncProgress({ phase: 'pull', done: 0, total: null });
+  }
   const payloadReadCache = runtime.payloadReadCache || new Map();
   runtime.payloadReadCache = payloadReadCache;
   const rawConflictPaths = runtime.rawConflictPaths || new Set();
@@ -3626,6 +3761,23 @@ async function pullInternal(syncConfig, runtime = {}) {
   stats.deleted += namespaceRepair.removed;
   stats.conflicts += namespaceRepair.remoteRemoved;
   if (namespaceRepair.remoteRemoved > 0) remote.needsConsolidation = true;
+  // Probe the structured bases for every unchanged structured file up front
+  // and in parallel. Doing this one file at a time inside the manifest loop
+  // costs a multi-round-trip OPFS walk per JSON/YAML file and is what kept
+  // the UI at "Scanning files 100%" for seconds on mobile.
+  const structuredBasePresence = await collectStructuredBasePresence(
+    Object.entries(manifest.files || {})
+      .filter(([path, entry]) => (
+        !entry?.deleted
+        && !entry?.restored
+        && entry.structured
+        && entry.hash
+        && local.get(path)?.hash === entry.hash
+        && !isConfigPath(path)
+      ))
+      .map(([path]) => path),
+    syncConfig
+  );
 
   // A directory tombstone may be the only remote entry for its descendants.
   // Apply it against the local file index before iterating manifest entries.
@@ -3694,7 +3846,7 @@ async function pullInternal(syncConfig, runtime = {}) {
         locallyDeletedPaths.delete(path);
         stats.conflicts += 1;
       } else {
-      if (!localEntry) localEntry = await currentLocalEntry(path);
+      if (!localEntry) localEntry = await resolveLocalEntry(local, path, state.files);
       if (localEntry) {
         if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
           const current = await currentLocalEntry(path);
@@ -3735,7 +3887,7 @@ async function pullInternal(syncConfig, runtime = {}) {
 
     const remoteDeletion = entry.deleted ? { path, entry } : findDeletedAncestor(manifest.files, path);
     if (remoteDeletion) {
-      if (!localEntry) localEntry = await currentLocalEntry(path);
+      if (!localEntry) localEntry = await resolveLocalEntry(local, path, state.files);
       const localWins = localChangedSinceState(localEntry, previous)
         && !isSessionMessagesPath(path);
       if (localWins) {
@@ -3771,7 +3923,7 @@ async function pullInternal(syncConfig, runtime = {}) {
       continue;
     }
 
-    if (!localEntry) localEntry = await currentLocalEntry(path);
+    localEntry = await resolveLocalEntry(local, path, state.files);
     const localDirty = localChangedSinceState(localEntry, previous);
     const remoteNewer = !localEntry || remoteEntryChanged(entry, previous);
 
@@ -3793,7 +3945,7 @@ async function pullInternal(syncConfig, runtime = {}) {
         deleted: false,
         remoteDeleted: false,
       };
-      if (entry.structured && await readStructuredBase(path, syncConfig) === undefined) {
+      if (entry.structured && !structuredBasePresence.has(path)) {
         const localData = parseStructuredContent(path, await localEntry.blob.text());
         await writeStructuredBase(
           path,
@@ -3937,12 +4089,19 @@ async function pushInternal(syncConfig, runtime = {}) {
   const state = runtime.state || await loadState(syncConfig);
   const remote = runtime.remote || await loadRemoteManifest(backend, syncConfig, state);
   const manifest = remote.manifest;
-  setSyncProgress({ phase: 'scan', done: 0, total: null });
-  const local = runtime.local || await localFileMap(
-    state,
-    syncConfig,
-    (done, total, doneBytes, totalBytes) => setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes })
-  );
+  let local = runtime.local;
+  if (!local) {
+    setSyncProgress({ phase: 'scan', done: 0, total: null });
+    local = await localFileMap(
+      state,
+      syncConfig,
+      (done, total, doneBytes, totalBytes) => setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes })
+    );
+    // The scan is finished; everything until the payload work is network I/O
+    // (authority probes, conditional-write checks). Keep the label honest
+    // instead of parking on "Scanning files 100%" for the whole prelude.
+    setSyncProgress({ phase: 'connect', done: 0, total: null });
+  }
   if (
     !state.authorityMarkerVerified
     && (remote.mode === 'sharded' ? remote.hasCausalAuthority : remote.exists)
@@ -4769,7 +4928,7 @@ export async function pullSync(syncConfig = getSyncConfig()) {
   syncConfig = assertSyncConfigured(syncConfig);
   return runExclusive(() => withBrowserSyncLock(
     syncConfig,
-    () => withStateLock(() => pullInternal(syncConfig))
+    () => withStateLock(() => withDirectoryHandleCache(() => pullInternal(syncConfig)))
   ));
 }
 
@@ -4777,7 +4936,7 @@ export async function pushSync(syncConfig = getSyncConfig()) {
   syncConfig = assertSyncConfigured(syncConfig);
   return runExclusive(() => withBrowserSyncLock(
     syncConfig,
-    () => withStateLock(() => {
+    () => withStateLock(() => withDirectoryHandleCache(() => {
       const payloadUploads = new Map();
       const uploadedPayloadKeys = new Set();
       const payloadReadCache = new Map();
@@ -4792,7 +4951,7 @@ export async function pushSync(syncConfig = getSyncConfig()) {
         await saveState(runtime.state, syncConfig);
         return result;
       });
-    })
+    }))
   ));
 }
 
@@ -4800,7 +4959,7 @@ export async function syncNow(syncConfig = getSyncConfig()) {
   syncConfig = assertSyncConfigured(syncConfig);
   return runExclusive(() => withBrowserSyncLock(
     syncConfig,
-    () => withStateLock(() => {
+    () => withStateLock(() => withDirectoryHandleCache(() => {
       const payloadUploads = new Map();
       const uploadedPayloadKeys = new Set();
       const payloadReadCache = new Map();
@@ -4821,7 +4980,7 @@ export async function syncNow(syncConfig = getSyncConfig()) {
         await saveState(runtime.state, syncConfig);
         return { pulled, pushed };
       });
-    })
+    }))
   ));
 }
 
