@@ -57,8 +57,10 @@ const MAX_REMOTE_PAYLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_PAYLOAD_DEDUPE_CACHE_BYTES = 64 * 1024 * 1024;
 // Version 4 marks the current structured config entry format. Entries
 // recorded before it may carry legacy payloads; those get scrubbed from the
-// bucket on sight. Portable credentials (LLM API keys, agent tokens) are part
-// of the synced config; only sync credentials stay device-local.
+// bucket on sight. The synced config is complete: LLM API keys, agent tokens,
+// search provider keys, the E2B key, and the sync/storage credentials all
+// travel with it so every device ends up with the same data. The bucket is
+// the trust boundary for those credentials.
 const CONFIG_REDACTION_VERSION = 4;
 const LARGE_FILE_BYTES = 16 * 1024 * 1024;
 const VERY_LARGE_FILE_BYTES = 64 * 1024 * 1024;
@@ -745,43 +747,6 @@ function isConfigPath(path) {
   return path === 'config.yaml' || path === 'config.yml' || path === 'config.json';
 }
 
-function stripLocalOnlyConfig(data) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
-  const next = { ...data };
-  delete next.sync;
-  delete next.selectedAgent;
-  delete next.dismissedAgents;
-
-  // Sandbox hosts are portable configuration, but each entry's reachability
-  // state (status/needsAuth) is ephemeral and stays device-local.
-  if (Array.isArray(next.agents)) {
-    next.agents = next.agents
-      .filter((agent) => agent && typeof agent === 'object' && typeof agent.url === 'string')
-      .map((agent) => ({
-        url: agent.url,
-        name: typeof agent.name === 'string' ? agent.name : agent.url,
-      }));
-  }
-
-  return next;
-}
-
-/** Re-attach this device's local-only settings after a merge. */
-function preserveLocalOnlyConfig(path, mergedData, localData = {}) {
-  if (!isConfigPath(path) || !mergedData || typeof mergedData !== 'object' || Array.isArray(mergedData)) {
-    return mergedData;
-  }
-
-  const next = stripLocalOnlyConfig(mergedData);
-  if (!localData || typeof localData !== 'object' || Array.isArray(localData)) return next;
-
-  for (const key of ['sync', 'selectedAgent', 'dismissedAgents']) {
-    if (Object.prototype.hasOwnProperty.call(localData, key)) next[key] = localData[key];
-  }
-
-  return next;
-}
-
 function pruneDeletedRecords(path, data, deletedSessionIds, deletedAgentIds, deletedLlmRecords = {}) {
   let next = data;
   if (path === 'session.json') next = pruneDeletedSessions(next, deletedSessionIds);
@@ -973,6 +938,8 @@ function assertProspectiveManifestMetadataSize(
         baseSize: MAX_REMOTE_PAYLOAD_BYTES,
         basePayloadSize: MAX_REMOTE_PAYLOAD_BYTES,
         basePayloadHash: hashPlaceholder,
+        // Legacy field name: version 4 marks the current full-config format.
+        // The payload itself is not redacted; every credential syncs.
         ...(isConfigPath(path)
           ? { redacted: true, redactionVersion: CONFIG_REDACTION_VERSION }
           : {}),
@@ -1779,7 +1746,7 @@ function validateRemoteManifest(rawManifest, syncConfig) {
       && !rawEntry.restored
       && !rawEntry.structured
     ) {
-      throw new Error(`Remote config must use the redacted structured sync format: ${path}.`);
+      throw new Error(`Remote config must use the structured sync format: ${path}.`);
     }
     if (rawEntry.restored != null && typeof rawEntry.restored !== 'boolean') {
       throw new Error(`Remote sync manifest has an invalid restoration marker for ${path}.`);
@@ -3448,10 +3415,9 @@ async function applyRemoteFile(
       deletedAgentIds,
       deletedLlmRecords
     );
-    const remoteSyncData = isConfigPath(path) ? stripLocalOnlyConfig(remoteData) : remoteData;
-    const remoteContent = formatStructuredContent(path, remoteSyncData);
+    const remoteContent = formatStructuredContent(path, remoteData);
     const remoteHash = await hashBytes(new TextEncoder().encode(remoteContent));
-    let finalSyncData = remoteSyncData;
+    let finalSyncData = remoteData;
     let merged = remoteSnapshot.candidateCount > 1;
     if (localEntry && options.mergeLocal) {
       const localData = pruneDeletedRecords(
@@ -3461,24 +3427,21 @@ async function applyRemoteFile(
         deletedAgentIds,
         deletedLlmRecords
       );
-      const localSyncData = isConfigPath(path) ? stripLocalOnlyConfig(localData) : localData;
       const baseData = await readStructuredBase(path, syncConfig);
-      finalSyncData = mergeLocalStructuredData(path, baseData, localSyncData, remoteSyncData, {
+      finalSyncData = mergeLocalStructuredData(path, baseData, localData, remoteData, {
         localUpdatedAt: localEntry.lastModified,
         remoteUpdatedAt: Date.parse(entry.updatedAt || 0),
       });
       merged = true;
     }
 
-    const finalData = preserveLocalOnlyConfig(path, finalSyncData, localRawData);
-    const content = formatStructuredContent(path, finalData);
-    const baselineData = preserveLocalOnlyConfig(path, remoteSyncData, localRawData);
-    const baselineContent = formatStructuredContent(path, baselineData);
+    const content = formatStructuredContent(path, finalSyncData);
+    const baselineContent = formatStructuredContent(path, remoteData);
     if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
       return { conflict: true };
     }
     await writePathText(path, content, { internal: true });
-    await writeStructuredBase(path, remoteSyncData, syncConfig);
+    await writeStructuredBase(path, remoteData, syncConfig);
     return {
       merged,
       remoteHash,
@@ -3949,7 +3912,7 @@ async function pullInternal(syncConfig, runtime = {}) {
         const localData = parseStructuredContent(path, await localEntry.blob.text());
         await writeStructuredBase(
           path,
-          isConfigPath(path) ? stripLocalOnlyConfig(localData) : localData,
+          localData,
           syncConfig
         );
       }
@@ -4432,7 +4395,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       const localText = await entry.blob.text();
       const localRawData = parseStructuredContent(path, localText);
       let localData = pruneDeletedRecords(path, localRawData, deletedSessionIds, deletedAgentIds);
-      syncData = isConfigPath(path) ? stripLocalOnlyConfig(localData) : localData;
+      syncData = localData;
 
       const shouldReadRemote = remoteEntry
         && !remoteEntry.deleted
@@ -4456,7 +4419,6 @@ async function pushInternal(syncConfig, runtime = {}) {
             deletedAgentIds,
             deletedLlmRecords
           );
-          const localSyncData = isConfigPath(path) ? stripLocalOnlyConfig(localData) : localData;
           const remoteData = pruneDeletedRecords(
             path,
             remoteRawData,
@@ -4464,9 +4426,8 @@ async function pushInternal(syncConfig, runtime = {}) {
             deletedAgentIds,
             deletedLlmRecords
           );
-          const remoteSyncData = isConfigPath(path) ? stripLocalOnlyConfig(remoteData) : remoteData;
           const baseData = await readStructuredBase(path, syncConfig);
-          syncData = mergeLocalStructuredData(path, baseData, localSyncData, remoteSyncData, {
+          syncData = mergeLocalStructuredData(path, baseData, localData, remoteData, {
             localUpdatedAt: entry.lastModified,
             remoteUpdatedAt: Date.parse(remoteEntry.updatedAt || 0),
           });
@@ -4474,10 +4435,8 @@ async function pushInternal(syncConfig, runtime = {}) {
         }
       }
 
-      const finalData = preserveLocalOnlyConfig(path, syncData, localRawData);
-      const finalContent = formatStructuredContent(path, finalData);
-      const syncContent = formatStructuredContent(path, syncData);
-      const syncBytes = new TextEncoder().encode(syncContent);
+      const finalContent = formatStructuredContent(path, syncData);
+      const syncBytes = new TextEncoder().encode(finalContent);
       contentHash = await hashBytes(syncBytes);
       contentSize = syncBytes.byteLength;
       if (contentSize > MAX_REMOTE_PAYLOAD_BYTES) {
@@ -4635,6 +4594,8 @@ async function pushInternal(syncConfig, runtime = {}) {
           ...(basePayloadHashValue ? { basePayloadHash: basePayloadHashValue } : {}),
         } : {}),
       } : { objectKey: objectKeyValue }),
+      // Legacy field name: version 4 marks the current full-config format.
+      // The payload itself is not redacted; every credential syncs.
       ...(isConfigPath(path) ? {
         redacted: true,
         redactionVersion: CONFIG_REDACTION_VERSION,
@@ -5086,7 +5047,6 @@ export const __syncInternals = {
   mergeRemoteManifests,
   mergeSets,
   objectPath,
-  preserveLocalOnlyConfig,
   pruneDeletedRecords,
   rememberDeletedPaths,
   remoteEntryChanged,
@@ -5095,7 +5055,6 @@ export const __syncInternals = {
   setProgressNotifyIntervalForTests,
   setSyncBackendFactoryForTests,
   stateAfterAppliedRemote,
-  stripLocalOnlyConfig,
   structuredBasePath,
   syncBackendIdentity,
   validateRemoteManifest,

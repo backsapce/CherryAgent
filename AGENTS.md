@@ -71,7 +71,7 @@ YAML-based config persisted in OPFS. Dot-path access, subscribe/notify, serializ
 
 ### Sync (`src/sync/`)
 
-S3/OSS-backed sync with ETag CAS, sharded manifests with vector clocks, Web Locks coordination, Yjs three-way merges, conflict backups under `files/Sync Conflicts/`, and a scrub journal. Sync credentials stay device-local; LLM API keys, agent tokens, search provider keys, and the E2B key sync with the config so re-authenticating a sandbox or rotating a key propagates to every device.
+S3/OSS-backed sync with ETag CAS, sharded manifests with vector clocks, Web Locks coordination, Yjs three-way merges, conflict backups under `files/Sync Conflicts/`, and a scrub journal. The entire config syncs, including LLM API keys, agent tokens, search provider keys, the E2B key, and the sync/storage credentials, so every device ends up with identical data; the bucket is the trust boundary for those credentials.
 
 ### i18n / PWA
 
@@ -94,4 +94,4 @@ React context i18n with dot-path keys and `{param}` interpolation (en, zh-CN, ja
 - Tool schemas are filtered by `checkAvailable()` before sending to the LLM
 - All browser↔agent-server traffic (auth, commands, jobs, files, web proxies, runs) multiplexes over one WebSocket per agent URL (`src/models/agentConnection.js` + `server/ws-protocol.js`); there is no `/agent` HTTP API anymore
 - Memory is a frozen snapshot loaded once per run; mid-session writes update disk but not the active prompt
-- Security invariants worth preserving: agent server stays loopback by default; sync credentials never leave the device; permission approval gates destructive commands; file reads/writes resolve unrestricted (absolute paths honored) while delete/move still refuse protected control-plane paths
+- Security invariants worth preserving: agent server stays loopback by default; the sync bucket is the trust boundary for the credentials it carries (nothing is stripped from the synced config); permission approval gates destructive commands; file reads/writes resolve unrestricted (absolute paths honored) while delete/move still refuse protected control-plane paths

@@ -21,12 +21,10 @@ const {
   mergeRemoteManifests,
   mergeSets,
   objectPath,
-  preserveLocalOnlyConfig,
   pruneDeletedRecords,
   remoteEntryChanged,
   restoredPathCandidates,
   restoreLocalChangedPathsOverDeletedAncestors,
-  stripLocalOnlyConfig,
   stateAfterAppliedRemote,
   structuredBasePath,
   syncBackendIdentity,
@@ -248,8 +246,8 @@ test('unchanged local children do not clear remote deleted parent tombstones', (
   assert.equal(manifestFiles['workspace/agent-a/skills/demo'].deleted, true);
 });
 
-test('sync projection keeps portable credentials and strips device-local settings', () => {
-  const local = {
+test('config pruning keeps the complete config, including credentials and device settings', () => {
+  const data = {
     theme: 'dark',
     agentTokens: { 'https://sandbox.test': 'agent-secret' },
     agents: [{
@@ -278,84 +276,19 @@ test('sync projection keeps portable credentials and strips device-local setting
     },
   };
 
-  const projected = stripLocalOnlyConfig(local);
-  assert.equal(projected.theme, 'dark');
-  // Portable credentials sync so re-authenticating a sandbox or rotating an
-  // API key propagates to every device.
-  assert.deepEqual(projected.agentTokens, { 'https://sandbox.test': 'agent-secret' });
-  assert.deepEqual(projected.e2b, { apiKey: 'e2b-secret', timeout: 30 });
-  assert.equal(projected.llm.apiKey, 'legacy-secret');
-  assert.equal(projected.llm.profiles.p1.apiKey, 'llm-secret');
-  assert.equal(projected.search.providers.tavily.apiKey, 'search-secret');
-  // Device-local state never leaves this device.
-  assert.deepEqual(projected.agents, [{ url: 'https://sandbox.test', name: 'Shared sandbox' }]);
-  assert.equal(projected.selectedAgent, undefined);
-  assert.equal(projected.dismissedAgents, undefined);
-  assert.equal(projected.sync, undefined);
-});
-
-test('a sync round trip carries uploaded keys to other devices', () => {
-  const local = {
-    agentTokens: { local: 'local-token' },
-    llm: {
-      profiles: {
-        p1: { id: 'p1', provider: 'openai', apiKey: 'local-llm-secret', model: 'gpt' },
-      },
-    },
-    search: {
-      provider: 'tavily',
-      providers: { tavily: { apiKey: 'local-search-secret' } },
-    },
-  };
-
-  // What this device uploads carries the keys and tokens.
-  const uploaded = stripLocalOnlyConfig(local);
-  assert.equal(uploaded.llm.profiles.p1.apiKey, 'local-llm-secret');
-  assert.deepEqual(uploaded.agentTokens, { local: 'local-token' });
-  assert.equal(uploaded.search.providers.tavily.apiKey, 'local-search-secret');
-
-  // That payload merged back onto this device keeps the credentials intact.
-  const merged = preserveLocalOnlyConfig('config.yaml', uploaded, local);
-  assert.equal(merged.llm.profiles.p1.apiKey, 'local-llm-secret');
-  assert.deepEqual(merged.agentTokens, { local: 'local-token' });
-  assert.equal(merged.search.providers.tavily.apiKey, 'local-search-secret');
-});
-
-test('remote config merge imports remote credentials while keeping device-only settings local', () => {
-  const remote = {
-    theme: 'light',
-    agents: [{ url: 'https://remote-sandbox.test', name: 'Remote sandbox' }],
-    agentTokens: { remote: 'remote-agent-token' },
-    sync: { bucket: 'attacker-bucket', secretAccessKey: 'remote-secret' },
-    e2b: { timeout: 60, apiKey: 'remote-e2b-secret' },
-    llm: {
-      profiles: {
-        p1: { id: 'p1', model: 'remote-model', apiKey: 'remote-llm-secret' },
-        p2: { id: 'p2', model: 'new-profile', apiKey: 'remote-new-secret' },
-      },
-    },
-  };
-  const local = {
-    sync: { bucket: 'local-bucket', secretAccessKey: 'local-secret' },
-    agentTokens: { local: 'token' },
-    agents: [{ url: 'https://local-sandbox.test' }],
-    selectedAgent: 'https://local-sandbox.test',
-    e2b: { apiKey: 'local-e2b-secret' },
-    llm: { profiles: { p1: { apiKey: 'local-llm-secret' } } },
-  };
-
-  const merged = preserveLocalOnlyConfig('config.yaml', remote, local);
-  assert.deepEqual(merged.sync, local.sync);
-  // Portable credentials sync both ways: remote tokens import, local
-  // tokens survive the merge.
-  assert.deepEqual(merged.agentTokens, { remote: 'remote-agent-token' });
-  assert.deepEqual(merged.agents, remote.agents);
-  assert.equal(merged.selectedAgent, local.selectedAgent);
-  assert.equal(merged.e2b.apiKey, 'remote-e2b-secret');
-  assert.equal(merged.e2b.timeout, 60);
-  assert.equal(merged.llm.profiles.p1.apiKey, 'remote-llm-secret');
-  assert.equal(merged.llm.profiles.p2.apiKey, 'remote-new-secret');
-  assert.equal(merged.llm.profiles.p1.model, 'remote-model');
+  // Nothing is stripped from the synced config: credentials, agent hosts,
+  // and device UI state all travel together so every device ends up identical.
+  const pruned = pruneDeletedRecords('config.yaml', data, new Set(), new Set());
+  assert.equal(pruned.theme, 'dark');
+  assert.deepEqual(pruned.agentTokens, { 'https://sandbox.test': 'agent-secret' });
+  assert.deepEqual(pruned.agents, data.agents);
+  assert.equal(pruned.selectedAgent, 'https://sandbox.test');
+  assert.deepEqual(pruned.dismissedAgents, ['https://old-sandbox.test']);
+  assert.deepEqual(pruned.sync, { bucket: 'private', accessKeyId: 'ak', secretAccessKey: 'sk' });
+  assert.deepEqual(pruned.e2b, { apiKey: 'e2b-secret', timeout: 30 });
+  assert.equal(pruned.llm.apiKey, 'legacy-secret');
+  assert.equal(pruned.llm.profiles.p1.apiKey, 'llm-secret');
+  assert.equal(pruned.search.providers.tavily.apiKey, 'search-secret');
 });
 
 test('backend identity isolates state by destination and normalizes Aliyun defaults', () => {
@@ -737,7 +670,7 @@ test('integrity-v3 manifests require exact sizes and config can never use a raw 
         objectKey: `cherry-agent/${objectPath('config.yaml')}`,
       },
     },
-  }, syncConfig), /config must use.*redacted structured/i);
+  }, syncConfig), /config must use.*structured sync format/i);
 });
 
 test('manifest integrity promotion waits for every bounded v3 semantic and payload size', () => {

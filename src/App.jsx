@@ -619,15 +619,16 @@ function App() {
     let sessionLoadSucceeded = false;
     config.init()
       .then(() => {
-        // OSS/S3 credentials intentionally stay local and cannot bootstrap a
-        // restore after the browser evicts this origin. Ask the browser to
-        // protect the OPFS bucket for existing sync users on every startup;
-        // persist() is idempotent and Chromium may grant it as engagement or
-        // PWA-install state changes.
+        // Sync settings and credentials live in config.yaml and sync with
+        // everything else, but a browser that evicts this origin loses the
+        // local copy needed to bootstrap a restore. Ask the browser to protect
+        // the OPFS bucket for existing sync users on every startup; persist()
+        // is idempotent and Chromium may grant it as engagement or PWA-install
+        // state changes.
         if (config.get('sync.enabled')) {
           requestPersistentStorage().then((status) => {
             if (status !== STORAGE_PERSISTENCE_STATUS.PERSISTENT) {
-              console.warn(`Browser storage remains ${status}; local sync credentials may be evicted.`);
+              console.warn(`Browser storage remains ${status}; local data may be evicted.`);
             }
           });
         }

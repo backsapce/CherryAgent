@@ -358,25 +358,6 @@
   cursor: not-allowed;
 }
 
-.sync-warning {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, var(--color-border-subtle));
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--color-warning) 10%, transparent);
-  color: var(--color-text-secondary);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.sync-warning svg {
-  color: var(--color-warning-text);
-  flex: 0 0 auto;
-  margin-top: 1px;
-}
-
 .sync-storage-protection {
   display: flex;
   align-items: center;

@@ -1990,11 +1990,6 @@ const Settings = ({
                 <p className={`settings-${syncMessage.type === 'error' ? 'error' : 'success'}`}>{syncMessage.text}</p>
               )}
 
-              <div className="sync-warning">
-                <AlertTriangle width={16} height={16} />
-                <span>{t('syncSettings.warning')}</span>
-              </div>
-
               <div className={`sync-storage-protection sync-storage-protection-${storagePersistence || 'checking'}`}>
                 {storagePersistence === STORAGE_PERSISTENCE_STATUS.PERSISTENT
                   ? <HardDrive width={18} height={18} />

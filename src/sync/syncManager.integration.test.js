@@ -1022,7 +1022,7 @@ test('an unsynced local delete keeps its logical version while pull sees the old
   }
 });
 
-test('config sync carries portable credentials and stores one structured representation', async () => {
+test('config sync carries every credential and setting and stores one structured representation', async () => {
   useMemoryOpfs();
   const backend = new MemoryBackend();
   const restoreBackend = installBackend(backend);
@@ -1032,9 +1032,17 @@ test('config sync carries portable credentials and stores one structured represe
       theme: 'dark',
       sync: { bucket: 'secret-bucket', accessKeyId: 'ak-secret', secretAccessKey: 'sk-secret' },
       agentTokens: { sandbox: 'agent-secret' },
-      agents: [{ url: 'https://sandbox.test', name: 'Shared sandbox', status: 'connected' }],
+      agents: [{
+        url: 'https://sandbox.test',
+        name: 'Shared sandbox',
+        status: 'connected',
+        needsAuth: false,
+      }],
+      selectedAgent: 'https://sandbox.test',
+      dismissedAgents: ['https://old-sandbox.test'],
       e2b: { apiKey: 'e2b-secret' },
       llm: { profiles: { p1: { id: 'p1', model: 'gpt', apiKey: 'llm-secret' } } },
+      search: { providers: { tavily: { apiKey: 'search-secret' } } },
     };
     await writePathText('config.yaml', yaml.dump(configData), { internal: true });
     await syncNow(SYNC_CONFIG);
@@ -1045,20 +1053,78 @@ test('config sync carries portable credentials and stores one structured represe
     assert.ok(entry.yjsKey);
     const remoteData = readStructuredUpdate(backend.objects.get(entry.yjsKey));
     assert.equal(remoteData.theme, 'dark');
-    assert.equal(remoteData.sync, undefined);
-    // Portable credentials sync so other devices pick up re-authenticated
-    // sandbox tokens and rotated API keys.
+    // The full config syncs, including storage credentials, agent hosts,
+    // device UI state, and every provider key.
+    assert.deepEqual(remoteData.sync, configData.sync);
     assert.deepEqual(remoteData.agentTokens, { sandbox: 'agent-secret' });
-    assert.deepEqual(remoteData.agents, [{ url: 'https://sandbox.test', name: 'Shared sandbox' }]);
+    assert.deepEqual(remoteData.agents, configData.agents);
+    assert.equal(remoteData.selectedAgent, 'https://sandbox.test');
+    assert.deepEqual(remoteData.dismissedAgents, ['https://old-sandbox.test']);
     assert.deepEqual(remoteData.e2b, { apiKey: 'e2b-secret' });
     assert.equal(remoteData.llm.profiles.p1.apiKey, 'llm-secret');
     assert.equal(remoteData.llm.profiles.p1.model, 'gpt');
+    assert.equal(remoteData.search.providers.tavily.apiKey, 'search-secret');
     assert.equal(backend.countPayloadPuts(), 1);
     // The local file keeps everything.
     const localText = await readPathText('config.yaml');
     assert.equal(localText.includes('sk-secret'), true);
     assert.equal(localText.includes('llm-secret'), true);
     assert.equal(localText.includes('agent-secret'), true);
+  } finally {
+    restoreBackend();
+  }
+});
+
+test('pull imports the complete remote config including sync credentials', async () => {
+  useMemoryOpfs();
+  const backend = new MemoryBackend();
+  const restoreBackend = installBackend(backend);
+  const manifestKey = objectKey(SYNC_CONFIG, CURRENT_MANIFEST_FILE);
+  const path = 'config.yaml';
+  try {
+    const configData = {
+      theme: 'light',
+      sync: {
+        bucket: 'remote-bucket',
+        accessKeyId: 'remote-ak',
+        secretAccessKey: 'remote-sk',
+      },
+      llm: { profiles: { p1: { id: 'p1', model: 'gpt', apiKey: 'llm-secret' } } },
+      e2b: { apiKey: 'e2b-secret' },
+    };
+    const content = formatStructuredContent(path, configData);
+    const update = createStructuredUpdate(configData);
+    const payloadHash = await sha256Bytes(update);
+    const yjsKey = objectKey(SYNC_CONFIG, __syncInternals.yjsPath(path, payloadHash));
+    backend.objects.set(yjsKey, update);
+    backend.setJson(manifestKey, {
+      version: 2,
+      integrityVersion: 3,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      files: {
+        [path]: {
+          structured: true,
+          deleted: false,
+          hash: await sha256Text(content),
+          hashType: 'content',
+          size: new TextEncoder().encode(content).byteLength,
+          payloadHash,
+          payloadSize: update.byteLength,
+          yjsKey,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          revision: 1,
+          revisionBy: 'remote-device',
+          redacted: true,
+          redactionVersion: 4,
+        },
+      },
+    });
+
+    await pullSync(SYNC_CONFIG);
+    const local = yaml.load(await readPathText(path));
+    assert.deepEqual(local.sync, configData.sync);
+    assert.equal(local.llm.profiles.p1.apiKey, 'llm-secret');
+    assert.equal(local.e2b.apiKey, 'e2b-secret');
   } finally {
     restoreBackend();
   }
@@ -1265,9 +1331,16 @@ test('a content-addressed secret config payload is not retained as a merge base'
     await syncNow(SYNC_CONFIG);
     const sanitized = backend.json(manifestKey).files[path];
     assert.equal(sanitized.baseYjsKey, undefined);
-    assert.notEqual(sanitized.yjsKey, oldKey);
-    assert.equal(backend.objects.has(oldKey), false);
-    assert.equal(readStructuredUpdate(backend.objects.get(sanitized.yjsKey)).sync, undefined);
+    assert.equal(sanitized.redactionVersion, 4);
+    // The full config is byte-identical to the legacy payload here, so the
+    // content-addressed key is legitimately reused; nothing secret is left
+    // behind as a merge base.
+    assert.equal(sanitized.yjsKey, oldKey);
+    assert.equal(backend.objects.has(oldKey), true);
+    assert.deepEqual(readStructuredUpdate(backend.objects.get(sanitized.yjsKey)).sync, {
+      accessKeyId: 'old-ak',
+      secretAccessKey: 'old-secret',
+    });
   } finally {
     restoreBackend();
   }
@@ -1403,10 +1476,19 @@ test('secret scrub survives a manifest CAS retry without persisting an optimisti
 
     const localConfig = yaml.load(await readPathText(path));
     assert.equal(localConfig.localOnly, true);
-    assert.equal(localConfig.sync.secretAccessKey, 'local-secret');
+    // The merged config is written locally and uploaded as-is: the remote
+    // credentials win this three-way merge, so every device converges on the
+    // same synced config.
+    assert.deepEqual(localConfig.sync, {
+      accessKeyId: 'remote-ak',
+      secretAccessKey: 'remote-secret',
+    });
     assert.equal(await readPathText('files/concurrent.txt'), 'concurrent');
     const sanitized = backend.json(manifestKey).files[path];
-    assert.equal(readStructuredUpdate(backend.objects.get(sanitized.yjsKey)).sync, undefined);
+    assert.deepEqual(readStructuredUpdate(backend.objects.get(sanitized.yjsKey)).sync, {
+      accessKeyId: 'remote-ak',
+      secretAccessKey: 'remote-secret',
+    });
     assert.equal(backend.count('putBytes', sanitized.yjsKey), 1);
     assert.equal(backend.objects.has(secretKey), false);
     assert.deepEqual(

@@ -382,7 +382,7 @@ export function formatSearchResults({ provider, query, results } = {}) {
  * Persists search provider credentials under config.yaml → search. Follows the
  * LLM settings convention: keys never appear in getters (hasApiKey flags only)
  * and sync with the config so configuring a provider propagates to every
- * device (see syncManager stripLocalOnlyConfig, which keeps the search subtree).
+ * device (the entire config, credentials included, is synced as-is).
  */
 const search = {
   getProviderTypes() {
