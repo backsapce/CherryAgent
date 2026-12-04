@@ -1048,7 +1048,7 @@ test('config sync carries every credential and setting and stores one structured
     await syncNow(SYNC_CONFIG);
 
     const entry = backend.json(manifestKey).files['config.yaml'];
-    assert.equal(entry.redacted, true);
+    assert.equal(entry.redacted, false);
     assert.equal(entry.objectKey, undefined);
     assert.ok(entry.yjsKey);
     const remoteData = readStructuredUpdate(backend.objects.get(entry.yjsKey));
@@ -1125,6 +1125,34 @@ test('pull imports the complete remote config including sync credentials', async
     assert.deepEqual(local.sync, configData.sync);
     assert.equal(local.llm.profiles.p1.apiKey, 'llm-secret');
     assert.equal(local.e2b.apiKey, 'e2b-secret');
+  } finally {
+    restoreBackend();
+  }
+});
+
+test('sync upgrades a projected v4 config and publishes the omitted local settings', async () => {
+  useMemoryOpfs();
+  const backend = new MemoryBackend();
+  const restoreBackend = installBackend(backend);
+  const path = 'config.yaml';
+  const manifestKey = objectKey(SYNC_CONFIG, CURRENT_MANIFEST_FILE);
+  try {
+    const host = { url: 'https://sandbox.test', name: 'Sandbox' };
+    await writePathText(path, yaml.dump({ theme: 'dark', agents: [host] }), { internal: true });
+    await syncNow(SYNC_CONFIG);
+    const manifest = backend.json(manifestKey);
+    Object.assign(manifest.files[path], { redactionVersion: 4, redacted: true });
+    backend.setJson(manifestKey, manifest);
+
+    useMemoryOpfs();
+    const settings = { sync: { secretAccessKey: 'local-key' }, selectedAgent: host.url,
+      agents: [{ ...host, status: 'connected' }] };
+    await writePathText(path, yaml.dump(settings), { internal: true });
+    await syncNow(SYNC_CONFIG);
+    const upgraded = backend.json(manifestKey).files[path];
+    assert.equal(upgraded.redactionVersion, 5);
+    assert.deepEqual(readStructuredUpdate(backend.objects.get(upgraded.yjsKey)), { ...settings, theme: 'dark' });
+    assert.deepEqual(yaml.load(await readPathText(path)), { ...settings, theme: 'dark' });
   } finally {
     restoreBackend();
   }
@@ -1331,7 +1359,7 @@ test('a content-addressed secret config payload is not retained as a merge base'
     await syncNow(SYNC_CONFIG);
     const sanitized = backend.json(manifestKey).files[path];
     assert.equal(sanitized.baseYjsKey, undefined);
-    assert.equal(sanitized.redactionVersion, 4);
+    assert.equal(sanitized.redactionVersion, 5);
     // The full config is byte-identical to the legacy payload here, so the
     // content-addressed key is legitimately reused; nothing secret is left
     // behind as a merge base.
@@ -1521,7 +1549,7 @@ test('structured metadata repair reuses an unchanged encoded payload', async () 
     backend.resetRequests();
     await syncNow(SYNC_CONFIG);
     const repaired = backend.json(manifestKey).files['config.yaml'];
-    assert.equal(repaired.redactionVersion, 4);
+    assert.equal(repaired.redactionVersion, 5);
     assert.equal(repaired.yjsKey, originalKey);
     assert.equal(backend.countPayloadPuts(), 0);
   } finally {

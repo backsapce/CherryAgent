@@ -55,13 +55,9 @@ const MAX_MANIFEST_OBJECT_BYTES = 16 * 1024 * 1024;
 const MAX_STRUCTURED_CANDIDATES = 32;
 const MAX_REMOTE_PAYLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_PAYLOAD_DEDUPE_CACHE_BYTES = 64 * 1024 * 1024;
-// Version 4 marks the current structured config entry format. Entries
-// recorded before it may carry legacy payloads; those get scrubbed from the
-// bucket on sight. The synced config is complete: LLM API keys, agent tokens,
-// search provider keys, the E2B key, and the sync/storage credentials all
-// travel with it so every device ends up with the same data. The bucket is
-// the trust boundary for those credentials.
-const CONFIG_REDACTION_VERSION = 4;
+// Keep the legacy manifest field name. Version 5 forces clients with an
+// already-synced, projected v4 config to publish their complete config.
+const CONFIG_FORMAT_VERSION = 5;
 const LARGE_FILE_BYTES = 16 * 1024 * 1024;
 const VERY_LARGE_FILE_BYTES = 64 * 1024 * 1024;
 // WebCrypto hashing and S3 response handling materialize payloads as
@@ -747,6 +743,25 @@ function isConfigPath(path) {
   return path === 'config.yaml' || path === 'config.yml' || path === 'config.json';
 }
 
+// Projected configs omitted the storage settings, agent selection and host
+// metadata. Fill only those omissions when migrating an older snapshot.
+function migrateProjectedConfig(path, entry, remote, local) {
+  if (!isConfigPath(path) || Number(entry.redactionVersion) >= CONFIG_FORMAT_VERSION
+    || !local || !remote || Object.hasOwn(remote, 'sync')) return remote;
+
+  const migrated = { ...remote };
+  for (const key of ['sync', 'selectedAgent', 'dismissedAgents']) {
+    if (!Object.hasOwn(remote, key) && Object.hasOwn(local, key)) migrated[key] = local[key];
+  }
+  if (Array.isArray(local.agents) && Array.isArray(remote.agents)) {
+    const hosts = new Map(local.agents.filter(host => host?.url).map(host => [host.url, host]));
+    migrated.agents = remote.agents.map(host => hosts.has(host?.url)
+      ? { ...hosts.get(host.url), ...host }
+      : host);
+  }
+  return migrated;
+}
+
 function pruneDeletedRecords(path, data, deletedSessionIds, deletedAgentIds, deletedLlmRecords = {}) {
   let next = data;
   if (path === 'session.json') next = pruneDeletedSessions(next, deletedSessionIds);
@@ -911,7 +926,7 @@ function assertProspectiveManifestMetadataSize(
       && previous?.hash === localEntry?.hash
       && Boolean(existing.structured) === structured
       && structuredCandidateEntries(existing).length <= 1
-      && (!isConfigPath(path) || existing.redactionVersion === CONFIG_REDACTION_VERSION);
+      && (!isConfigPath(path) || existing.redactionVersion === CONFIG_FORMAT_VERSION);
     if (alreadyCurrent) continue;
     projectedChange = true;
     const hash = /^[a-f\d]{64}$/i.test(String(localEntry?.hash || ''))
@@ -938,10 +953,8 @@ function assertProspectiveManifestMetadataSize(
         baseSize: MAX_REMOTE_PAYLOAD_BYTES,
         basePayloadSize: MAX_REMOTE_PAYLOAD_BYTES,
         basePayloadHash: hashPlaceholder,
-        // Legacy field name: version 4 marks the current full-config format.
-        // The payload itself is not redacted; every credential syncs.
         ...(isConfigPath(path)
-          ? { redacted: true, redactionVersion: CONFIG_REDACTION_VERSION }
+          ? { redacted: false, redactionVersion: CONFIG_FORMAT_VERSION }
           : {}),
       }
       : {
@@ -2005,9 +2018,9 @@ function entryMayContainUnredactedConfig(entry = {}) {
     entry
     && !entry.deleted
     && (
-      entry.redactionVersion !== CONFIG_REDACTION_VERSION
+      entry.redactionVersion !== CONFIG_FORMAT_VERSION
       || structuredCandidateEntries(entry).some(
-        (candidate) => candidate.redactionVersion !== CONFIG_REDACTION_VERSION
+        (candidate) => candidate.redactionVersion !== CONFIG_FORMAT_VERSION
       )
     )
   );
@@ -3417,7 +3430,8 @@ async function applyRemoteFile(
     );
     const remoteContent = formatStructuredContent(path, remoteData);
     const remoteHash = await hashBytes(new TextEncoder().encode(remoteContent));
-    let finalSyncData = remoteData;
+    const migratedRemote = migrateProjectedConfig(path, entry, remoteData, localRawData);
+    let finalSyncData = migratedRemote;
     let merged = remoteSnapshot.candidateCount > 1;
     if (localEntry && options.mergeLocal) {
       const localData = pruneDeletedRecords(
@@ -3428,7 +3442,7 @@ async function applyRemoteFile(
         deletedLlmRecords
       );
       const baseData = await readStructuredBase(path, syncConfig);
-      finalSyncData = mergeLocalStructuredData(path, baseData, localData, remoteData, {
+      finalSyncData = mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
         localUpdatedAt: localEntry.lastModified,
         remoteUpdatedAt: Date.parse(entry.updatedAt || 0),
       });
@@ -4336,9 +4350,9 @@ async function pushInternal(syncConfig, runtime = {}) {
       || (isConfigPath(path) && deletedAgentIds.size > 0);
     const needsSecretScrub = isConfigPath(path)
       && (
-        remoteEntry?.redactionVersion !== CONFIG_REDACTION_VERSION
+        remoteEntry?.redactionVersion !== CONFIG_FORMAT_VERSION
         || structuredCandidateEntries(remoteEntry).some(
-          (candidate) => candidate.redactionVersion !== CONFIG_REDACTION_VERSION
+          (candidate) => candidate.redactionVersion !== CONFIG_FORMAT_VERSION
         )
       );
     const remoteIntegrityCurrent = remoteEntry?.hashType === 'content'
@@ -4427,7 +4441,8 @@ async function pushInternal(syncConfig, runtime = {}) {
             deletedLlmRecords
           );
           const baseData = await readStructuredBase(path, syncConfig);
-          syncData = mergeLocalStructuredData(path, baseData, localData, remoteData, {
+          const migratedRemote = migrateProjectedConfig(path, remoteEntry, remoteData, localData);
+          syncData = mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
             localUpdatedAt: entry.lastModified,
             remoteUpdatedAt: Date.parse(remoteEntry.updatedAt || 0),
           });
@@ -4594,11 +4609,9 @@ async function pushInternal(syncConfig, runtime = {}) {
           ...(basePayloadHashValue ? { basePayloadHash: basePayloadHashValue } : {}),
         } : {}),
       } : { objectKey: objectKeyValue }),
-      // Legacy field name: version 4 marks the current full-config format.
-      // The payload itself is not redacted; every credential syncs.
       ...(isConfigPath(path) ? {
-        redacted: true,
-        redactionVersion: CONFIG_REDACTION_VERSION,
+        redacted: false,
+        redactionVersion: CONFIG_FORMAT_VERSION,
       } : {}),
     };
     if (JSON.stringify(remoteEntry || null) !== JSON.stringify(nextManifestEntry)) {
