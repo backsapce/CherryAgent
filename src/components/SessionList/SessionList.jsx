@@ -9,6 +9,7 @@ import {
 } from './wakeupCountdown';
 import config from '../../config/config';
 import { sortSessions } from '../../sessionRefresh';
+import { getSessionRunStatus } from '../../sessionRuns';
 import {
   DEFAULT_FOLDER_HIDDEN_KEY,
   DEFAULT_FOLDER_ID,
@@ -116,6 +117,9 @@ const SessionItem = ({
   dragging,
 }) => {
   const { t } = useI18n();
+  const status = getSessionRunStatus(session, running);
+  const statusLabel = status ? t(`message.${status}`) : undefined;
+  const openedOutcome = status && status !== 'running' ? session.lastRunOutcome : undefined;
 
   return (
     <div
@@ -123,15 +127,17 @@ const SessionItem = ({
       draggable
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
-      onClick={() => onSelect(session.id)}
+      onClick={() => onSelect(session.id, openedOutcome)}
     >
       <div className="session-item-row">
         <div className="session-item-title">
-          {running && (
+          {status && (
             <span
-              className="session-running-indicator"
-              title={t('message.running')}
-              aria-label={t('message.running')}
+              className="session-status-indicator"
+              data-status={status}
+              role="img"
+              title={statusLabel}
+              aria-label={statusLabel}
             />
           )}
           {hasScheduledWakeup(session) && (
@@ -401,10 +407,6 @@ const SessionList = ({
     window.addEventListener('resize', checkScreen);
     return () => window.removeEventListener('resize', checkScreen);
   }, []);
-
-  const handleSelectSession = useCallback((sessionId) => {
-    onSelectSession(sessionId);
-  }, [onSelectSession]);
 
   // Declared before handleNewSession, which references expandFolder in its
   // dependency array: a later declaration would be a use-before-initialization
@@ -738,7 +740,7 @@ const SessionList = ({
                             return agent ? agent.name : agentId;
                           })()}
                           running={runningSessionIds.has(session.id)}
-                          onSelect={handleSelectSession}
+                          onSelect={onSelectSession}
                           onDelete={onDeleteSession}
                           onCancelWakeup={onCancelWakeup}
                           onDragStart={(event) => handleSessionDragStart(event, session)}

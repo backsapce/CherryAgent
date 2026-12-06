@@ -1,3 +1,27 @@
+// Store the status and turn identity as one value so session merges keep them
+// paired. Sandbox wake-ups can keep the same reply id across multiple turns.
+export function createSessionRunOutcome(replyId, status, remoteSequence = 0) {
+  return `${status}:${replyId}:${remoteSequence}`;
+}
+
+export function getSessionRunStatus(session, running) {
+  const remoteStatus = session.remoteRun?.status;
+  if (remoteStatus === 'waiting') return null;
+  if (running || remoteStatus === 'running') return 'running';
+
+  const { lastRunOutcome, readRunOutcome } = session;
+  if (typeof lastRunOutcome !== 'string' || lastRunOutcome === readRunOutcome) return null;
+  const [status] = lastRunOutcome.split(':', 1);
+  return status === 'completed' || status === 'error' ? status : null;
+}
+
+export function markSessionRunRead(session, openedOutcome) {
+  if (!openedOutcome || session.lastRunOutcome !== openedOutcome || session.readRunOutcome === openedOutcome) {
+    return session;
+  }
+  return { ...session, readRunOutcome: openedOutcome };
+}
+
 /**
  * Track in-flight agent turns by session.
  *

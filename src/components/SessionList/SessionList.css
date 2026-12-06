@@ -333,14 +333,25 @@
   gap: 6px;
 }
 
-.session-running-indicator {
+.session-status-indicator {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
+}
+
+.session-status-indicator[data-status="running"] {
   background: var(--color-accent-strong);
   box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent-strong) 45%, transparent);
   animation: session-running-pulse 1.6s ease-out infinite;
+}
+
+.session-status-indicator[data-status="error"] {
+  background: var(--color-danger-fill);
+}
+
+.session-status-indicator[data-status="completed"] {
+  background: var(--color-success);
 }
 
 .session-wakeup-cancel {
@@ -411,7 +422,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .session-running-indicator {
+  .session-status-indicator[data-status="running"] {
     animation: none;
   }
 }

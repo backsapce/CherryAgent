@@ -57,7 +57,7 @@ import {
   sessionFolderKey,
   sortSessionFolders,
 } from './sessionFolders';
-import { createSessionRunRegistry } from './sessionRuns';
+import { createSessionRunOutcome, createSessionRunRegistry, markSessionRunRead } from './sessionRuns';
 import { buildWakeupMessage, createOrReplaceTurnWakeup, findNextWakeup } from './agent/wakeup';
 import { WifiOff, Refresh, ChevronRight } from './components/Icons/Icons';
 import { boundContextFilesForPrompt, stripLegacyContextFileSummary } from './contextFiles';
@@ -846,14 +846,6 @@ function App() {
   const activeSessionAgentLoading = Boolean(
     !agentListReady && (!activeSessionId || activeSession?.agentId)
   );
-  const busySessionIdsForUi = new Set([
-    ...runningSessionIds,
-    ...pendingSessionIds,
-    ...stoppingSessionIds,
-    ...sessions
-      .filter((session) => session.remoteRun?.status === 'running')
-      .map((session) => session.id),
-  ]);
   const selectedAgentId = activeSession?.agentId || lastAgentId || null;
   const activeAgentConfig = selectedAgentId ? agentList.find((agent) => agent.id === selectedAgentId) : null;
   const firstLlmProfileId = llm.getProfiles()[0]?.id || null;
@@ -1169,7 +1161,7 @@ function App() {
     }
   }, [sessions, activeSessionId, agentList, agentListReady, lastAgentId, currentLlmProfileId, getAgentDefaultLlmId, flushPendingSessionSave, messageQueue, evictSavedBodies]);
 
-  const handleSelectSession = useCallback(async (sessionId) => {
+  const handleSelectSession = useCallback(async (sessionId, openedOutcome) => {
     const requestId = ++sessionLoadRequestRef.current;
     const sessionIncarnation = sessionIncarnationsRef.current.get(sessionId) || 0;
     setActiveSessionId(sessionId);
@@ -1182,6 +1174,11 @@ function App() {
     const llmProfileId = session?.llmProfileId || llm.getActiveProfileId();
     setCurrentLlmProfileId(llmProfileId || null);
     if (session?.messages) {
+      if (openedOutcome) {
+        setSessions((prev) => prev.map((item) => (
+          item.id === sessionId ? markSessionRunRead(item, openedOutcome) : item
+        )));
+      }
       sessionLoadingRequestsRef.current.delete(sessionId);
       setLoadingSessionIds((prev) => {
         if (!prev.has(sessionId)) return prev;
@@ -1238,9 +1235,11 @@ function App() {
       setSessions((prev) => {
         if (!isCurrent()) return prev;
         const retained = preserveLoadedMessages ? prev : evictSavedBodies(prev, sessionId);
-        return retained.map((item) => (
-          item.id === sessionId && !item.messages ? { ...item, messages: loadedMessages } : item
-        ));
+        return retained.map((item) => {
+          if (item.id !== sessionId) return item;
+          const hydrated = item.messages ? item : { ...item, messages: loadedMessages };
+          return markSessionRunRead(hydrated, openedOutcome);
+        });
       });
     } catch (error) {
       console.error(`Failed to load session ${sessionId}:`, error);
@@ -1650,6 +1649,7 @@ function App() {
       session.id === sessionId
         ? {
             ...session,
+            ...(session.lastRunOutcome ? { lastRunOutcome: '' } : {}),
             messages: upsertSessionReply(
               session.messages,
               sessionMessages,
@@ -1712,7 +1712,7 @@ function App() {
     };
 
     // Helper: update message in state
-    const updateMessage = (fields, { touch = false } = {}) => {
+    const updateMessage = (fields, { touch = false, terminalStatus } = {}) => {
       // Capture the reducer output and its cursor before React queues the
       // functional update. Reading these mutable closure values inside the
       // updater could pair older text with a newer cursor and skip events on
@@ -1730,6 +1730,9 @@ function App() {
         agentEventState.reasoningParsers
       );
       const preview = String(fields.content ?? run.streamingContent ?? '');
+      const lastRunOutcome = terminalStatus
+        ? createSessionRunOutcome(replyId, terminalStatus, lastRemoteEventSequence)
+        : null;
       updateSessionsForRun((prev) => {
         const next = prev.map((c) =>
           c.id === sessionId
@@ -1739,6 +1742,7 @@ function App() {
                 // text exists. Keep the last meaningful preview in that gap.
                 lastMessage: preview.trim() ? preview.slice(0, 60) : c.lastMessage,
                 ...(touch ? sessionTimeFields() : {}),
+                ...(lastRunOutcome ? { lastRunOutcome } : {}),
                 messages: upsertSessionReply(
                   c.messages,
                   sessionMessages,
@@ -2163,7 +2167,10 @@ function App() {
         ...(result?.summaryState?.content
           ? { summaryState: result.summaryState }
           : {}),
-      }, { touch: true });
+      }, {
+        touch: true,
+        terminalStatus: responseCompleted && !wakeupEndedTurn ? 'completed' : null,
+      });
       if (responseCompleted) {
         automaticTitleInput = { sessionId, sessionMessages, replyId, finalContent };
       }
@@ -2305,7 +2312,10 @@ function App() {
           // on failure so the error and Retry action cannot be hidden behind a
           // partial or empty text segment.
           transcript: [],
-        }, { touch: true });
+        }, {
+          touch: true,
+          terminalStatus: confirmedRemoteFailureStatus === 'aborted' ? null : 'error',
+        });
       }
     } finally {
       if (run.rafId) {
@@ -2520,6 +2530,7 @@ function App() {
         rememberReadBody(session.id, storedMessages);
         const terminalFailure = latest.status === 'error' || latest.status === 'interrupted';
         const replyId = latest.replyId || generateId();
+        const sequence = Number(latest.sequence) || 0;
         const terminalDetail = latest.status === 'interrupted'
           ? appT('message.runInterrupted')
           : (String(latest.error || '').trim()
@@ -2557,12 +2568,16 @@ function App() {
           return {
             ...item,
             messages,
-            ...(terminalFailure ? { lastMessage: terminalContent.slice(0, 60), ...sessionTimeFields() } : {}),
+            ...(terminalFailure ? {
+              lastMessage: terminalContent.slice(0, 60),
+              lastRunOutcome: createSessionRunOutcome(replyId, 'error', sequence),
+              ...sessionTimeFields(),
+            } : {}),
             remoteRun: {
               id: latest.id,
               url: agent.sandboxUrl,
               replyId,
-              sequence: Number(latest.sequence) || 0,
+              sequence,
               // Mark completed discoveries as pending once so streamResponse
               // fetches their event log and durable result.
               status: terminalFailure
@@ -3211,7 +3226,7 @@ function App() {
         onToggleCollapse={() => setLeftPanelCollapsed(prev => !prev)}
         sessionAgents={sessionAgents}
         agentList={agentList}
-        runningSessionIds={busySessionIdsForUi}
+        runningSessionIds={runningSessionIds}
         folders={sessionFolders}
         onAddFolder={handleAddSessionFolder}
         onRenameFolder={handleRenameSessionFolder}

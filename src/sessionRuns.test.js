@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSessionRunRegistry } from './sessionRuns.js';
+import {
+  createSessionRunOutcome,
+  createSessionRunRegistry,
+  getSessionRunStatus,
+  markSessionRunRead,
+} from './sessionRuns.js';
 
 test('session runs start, abort, and finish independently', async () => {
   const snapshots = [];
@@ -104,4 +109,37 @@ test('abortAll signals every active session and returns every completion', async
   registry.finish('session-a', first);
   registry.finish('session-b', second);
   await Promise.all(completions);
+});
+
+
+test('history shows the latest outcome until that session is opened', () => {
+  const completed = { lastRunOutcome: createSessionRunOutcome('reply-a', 'completed') };
+  const failed = { lastRunOutcome: createSessionRunOutcome('reply-b', 'error') };
+
+  assert.equal(getSessionRunStatus({}, false), null);
+  assert.equal(getSessionRunStatus(completed, true), 'running');
+  assert.equal(getSessionRunStatus(completed, false), 'completed');
+  assert.equal(getSessionRunStatus(failed, false), 'error');
+
+  const read = markSessionRunRead(completed, completed.lastRunOutcome);
+  assert.equal(getSessionRunStatus(read, false), null);
+  assert.equal(getSessionRunStatus(JSON.parse(JSON.stringify(read)), false), null);
+  assert.equal(getSessionRunStatus(failed, false), 'error');
+  assert.equal(getSessionRunStatus(markSessionRunRead(failed, failed.lastRunOutcome), false), null);
+});
+
+test('opening during a run or against a stale outcome leaves a newer result unread', () => {
+  const previous = createSessionRunOutcome('reply-a', 'completed', 10);
+  const latest = createSessionRunOutcome('reply-a', 'completed', 20);
+  const session = { lastRunOutcome: latest, readRunOutcome: previous };
+
+  assert.strictEqual(markSessionRunRead(session, undefined), session);
+  assert.strictEqual(markSessionRunRead(session, previous), session);
+  assert.equal(getSessionRunStatus(session, false), 'completed');
+});
+
+test('history distinguishes a detached running sandbox from a scheduled wait', () => {
+  assert.equal(getSessionRunStatus({ remoteRun: { status: 'running' } }, false), 'running');
+  assert.equal(getSessionRunStatus({ remoteRun: { status: 'waiting' } }, true), null);
+  assert.equal(getSessionRunStatus({ remoteRun: { status: 'aborted' } }, false), null);
 });
