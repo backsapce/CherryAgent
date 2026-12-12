@@ -592,7 +592,7 @@
   line-height: 1.55;
   color: var(--color-text-content);
   white-space: normal;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 /* Codex-style blur-in: freshly streamed words resolve from blurred to clear
@@ -751,7 +751,8 @@
   border: 1px solid var(--color-border);
   border-radius: 8px;
   padding: 12px;
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .message-code-block {
