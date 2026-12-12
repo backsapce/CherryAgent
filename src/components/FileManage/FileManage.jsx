@@ -14,6 +14,7 @@ import { downloadBlobFile } from '../../utils/misc.js';
 import { ChevronRight, ChevronDown, Folder, File, FilePlus, FolderPlus, Refresh, X, Upload, Cloud, HardDrive, Trash, Download, Eye, FileEdit, Spinner, MultiSelect } from '../Icons/Icons';
 import FileEditor from './FileEditor';
 import ImagePreview from '../ImagePreview/ImagePreview';
+import { usePreviewHistory } from '../ImagePreview/previewHistory';
 import { directoryImageNames, isImageFile } from './imagePreviewUtils';
 import { isCurrentAgentWorkspace, isOrphanedAgentWorkspace, joinFileManagerPath, normalizeFileManagerPath } from './pathUtils';
 import { getDefaultFileSource } from './fileSource';
@@ -440,6 +441,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
     setPreviewingImage(null);
     setAiInfoVisible(false);
   }, []);
+  usePreviewHistory(Boolean(show && previewingImage), handlePreviewClose);
   const handlePreviewNavigate = useCallback((offset) => {
     setPreviewingImage((current) => {
       if (!current) return null;

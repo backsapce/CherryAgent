@@ -38,6 +38,7 @@ import { resolveThinkingElapsed, timestampOf } from './thinkingElapsed';
 import { deriveUsageStats, formatStatNumber, formatStatMs } from './usageStats';
 import { formatWakeupCountdown } from '../SessionList/wakeupCountdown';
 import ImagePreview from '../ImagePreview/ImagePreview';
+import { usePreviewHistory } from '../ImagePreview/previewHistory';
 import {
   collectAgentWorkspaceFiles,
   collectSandboxFiles,
@@ -2303,7 +2304,11 @@ const MessagePanel = forwardRef(({
     ? historyImagePreview
     : null;
   const currentHistoryImage = activeHistoryImagePreview?.images[activeHistoryImagePreview.index];
-
+  const closeHistoryPreview = () => {
+    setHistoryImagePreview(null);
+    setHistoryAiInfoVisible(false);
+  };
+  usePreviewHistory(Boolean(currentHistoryImage), closeHistoryPreview);
 
   const rowActions = useRowActions({ handleEditTextChange, handleEditKeyDown, cancelEditMessage, submitEditMessage, startEditMessage, handleCopyMessage, onForkMessage, onRetry, onStopStreaming });
 
@@ -2712,10 +2717,7 @@ const MessagePanel = forwardRef(({
           hasNext={activeHistoryImagePreview.index < activeHistoryImagePreview.images.length - 1}
           onPrevious={() => handleHistoryPreviewNavigate(-1)}
           onNext={() => handleHistoryPreviewNavigate(1)}
-          onClose={() => {
-            setHistoryImagePreview(null);
-            setHistoryAiInfoVisible(false);
-          }}
+          onClose={closeHistoryPreview}
           showAiInfo={historyAiInfoVisible}
           onAiInfoVisibilityChange={setHistoryAiInfoVisible}
         />
