@@ -28,7 +28,6 @@ import {
 import { getScheduleWakeupRunAtMs } from './toolWakeupCountdown';
 import { formatWaitDuration, getWaitCommandStartedAtMs, getWaitCommandWaitSeconds } from './toolWaitCountdown';
 import { isJobToolName, jobCommandHint, jobTerminalText, parseJobSnapshot } from './jobToolOutput';
-import { resolveToolExpanded, toggleToolExpanded } from './toolExpansion';
 import { stripLegacyContextFileSummary } from '../../contextFiles';
 import { formatBytes, imageMimeFromPath } from '../../utils/misc.js';
 import { checkForUpdates, getUpdateStatus, subscribeUpdateStatus } from '../../utils/updateCheck';
@@ -666,10 +665,6 @@ function parseFileEdit(toolCall) {
   }
 }
 
-// Small diffs open like ZCode's edit cards; big rewrites stay collapsed with
-// the +/- counts visible in the header.
-const TOOL_DIFF_AUTO_EXPAND_ROWS = 60;
-
 const DiffStat = ({ added, removed }) => {
   if (!added && !removed) return null;
   return (
@@ -707,9 +702,7 @@ const ToolDiffBody = ({ edit }) => {
 
 const ToolFileDiff = ({ toolCall, edit }) => {
   const { t } = useI18n();
-  const [expanded, setExpanded] = useState(
-    () => parseUnifiedDiff(edit.diff || '').length <= TOOL_DIFF_AUTO_EXPAND_ROWS
-  );
+  const [expanded, setExpanded] = useState(false);
   return (
     <div className={`tool-block tool-diff-block${expanded ? ' expanded' : ''}`}>
       <div className="tool-header" onClick={() => setExpanded((v) => !v)}>
@@ -883,19 +876,8 @@ const WaitCommandToolLabel = ({ label, waitSeconds, startedAtMs, active }) => {
 
 const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
   const { t } = useI18n();
-  const isLegacyExecute = !!toolCall?.cmd;
-  // Commands that stay in flight for a while (execute, and wait_command which
-  // blocks on a managed job) auto-open so their streaming terminal is visible;
-  // quick job calls (start/get/stop) stay collapsed until clicked.
-  const autoExpandWhileRunning = isLegacyExecute
-    ? !toolCall?.result
-    : ['execute_command', 'wait_command'].includes(toolCall?.name)
-      && ['pending', 'running'].includes(toolCall?.status);
-  // Live execute output auto-opens, but that must never swallow the click:
-  // an explicit user toggle wins even while the command is still running.
-  const [userExpanded, setUserExpanded] = useState(null);
-  const effectiveExpanded = resolveToolExpanded(userExpanded, autoExpandWhileRunning);
-  const toggleExpanded = () => setUserExpanded(toggleToolExpanded(userExpanded, autoExpandWhileRunning));
+  const [expanded, setExpanded] = useState(false);
+  const toggleExpanded = () => setExpanded((value) => !value);
 
   if (!toolCall) return null;
 
@@ -904,9 +886,9 @@ const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
     const { cmd, result } = toolCall;
     const hasOutput = result && (result.stdout || result.stderr);
     return (
-      <div className={`tool-block${effectiveExpanded ? ' expanded' : ''}`}>
+      <div className={`tool-block${expanded ? ' expanded' : ''}`}>
         <div className="tool-header" onClick={toggleExpanded}>
-          <ChevronRight className={effectiveExpanded ? 'expanded' : ''} width={11} height={11} />
+          <ChevronRight className={expanded ? 'expanded' : ''} width={11} height={11} />
           <span className="tool-label">{t('message.execute')}</span>
           <span className="tool-cmd">{cmd}</span>
           {result && (
@@ -916,7 +898,7 @@ const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
           )}
           {!result && <span className="tool-exit-code running">{t('message.running')}</span>}
         </div>
-        {effectiveExpanded && hasOutput && (
+        {expanded && hasOutput && (
           <div className="tool-output terminal-output">
             <OldExecuteTerminalOutput result={result} />
           </div>
@@ -969,9 +951,9 @@ const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
   const detailOutput = result || controlInput;
 
   return (
-    <div className={`tool-block${effectiveExpanded ? ' expanded' : ''}${isImageGeneration ? ' image-generation-tool' : ''}`}>
+    <div className={`tool-block${expanded ? ' expanded' : ''}${isImageGeneration ? ' image-generation-tool' : ''}`}>
       <div className="tool-header" onClick={toggleExpanded}>
-        <ChevronRight className={effectiveExpanded ? 'expanded' : ''} width={11} height={11} />
+        <ChevronRight className={expanded ? 'expanded' : ''} width={11} height={11} />
         {isImageGeneration && <ImageGenerate width={13} height={13} className="tool-kind-icon" />}
         {Number.isFinite(wakeupRunAtMs) ? (
           <ScheduleWakeupToolLabel key={wakeupRunAtMs} label={label} runAtMs={wakeupRunAtMs} />
@@ -1009,7 +991,7 @@ const ToolBlock = ({ toolCall, onStopStreaming, agentId, sandboxUrl }) => {
           </button>
         )}
       </div>
-      {effectiveExpanded && (detailOutput || (renderTerminal && ['pending', 'running'].includes(status))) && (
+      {expanded && (detailOutput || (renderTerminal && ['pending', 'running'].includes(status))) && (
         <div className={`tool-output ${renderTerminal ? 'terminal-output' : ''}`}>
           {renderTerminal ? (
             <ToolTerminal output={isJobCall ? jobTerminalText(toolCall, job) : executeTerminalOutput(toolCall)} />
