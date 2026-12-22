@@ -1548,6 +1548,7 @@
 
 .thinking-preview {
   flex: 1;
+  padding-inline-end: 0.2em; /* room for the last italic glyph */
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -1567,6 +1568,7 @@
 
 .thinking-toggle {
   display: inline-flex;
+  white-space: nowrap;
   align-items: center;
   gap: 5px; /* same as .tool-header so labels line up */
   background: var(--color-thinking-bg);

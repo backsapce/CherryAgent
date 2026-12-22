@@ -33,7 +33,7 @@ import { isJobToolName, jobCommandHint, jobTerminalText, parseJobSnapshot } from
 import { stripLegacyContextFileSummary } from '../../contextFiles';
 import { formatBytes, imageMimeFromPath } from '../../utils/misc.js';
 import { checkForUpdates, getUpdateStatus, subscribeUpdateStatus } from '../../utils/updateCheck';
-import { hasRenderableTranscript } from './transcriptVisibility';
+import { hasRenderableTranscript, liveThinkingSegment } from './transcriptVisibility';
 import { rehypeStreamWords } from './streamBlur';
 import { resolveThinkingElapsed, timestampOf } from './thinkingElapsed';
 import { deriveUsageStats, formatStatNumber, formatStatMs } from './usageStats';
@@ -569,7 +569,7 @@ const ThinkingBlock = ({ thinking, isThinking, startedAt, finishedAt }) => {
     el.classList.toggle('overflowing', el.scrollWidth > el.clientWidth + 1);
   }, [previewText]);
 
-  if (!thinking && !isThinking) return null;
+  if (!isThinking && !thinking?.trim()) return null;
 
   const shownElapsed = resolveThinkingElapsed({
     startedAt: effectiveStartedAt,
@@ -1053,6 +1053,8 @@ const ImageGenerationStatus = () => {
 const AssistantTranscript = ({ transcript, toolCalls, streaming, onStopStreaming, agentId, sandboxUrl }) => {
   const toolsById = useMemo(() => new Map((toolCalls || []).map((tool) => [tool.id, tool])), [toolCalls]);
 
+  const thinkingSegment = liveThinkingSegment(transcript, streaming);
+
   const renderSegment = (segment) => {
     // Only the still-growing segment animates its fresh words in; finished
     // segments render the plain plugin set.
@@ -1065,7 +1067,7 @@ const AssistantTranscript = ({ transcript, toolCalls, streaming, onStopStreaming
         <div className="transcript-reasoning-segment" key={segment.id}>
           <ThinkingBlock
             thinking={parsedReasoning.thinking}
-            isThinking={streaming && segment.status !== 'finished' && !parsedReasoning.closed}
+            isThinking={segment === thinkingSegment && !parsedReasoning.closed}
             startedAt={segment.startedAt}
             finishedAt={segment.finishedAt}
           />
