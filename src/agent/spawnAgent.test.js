@@ -3,6 +3,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { simulateReadableStream } from 'ai';
 import { MockLanguageModelV3 } from 'ai/test';
 import config from '../config/config.js';
+import { getAgent, updateAgentConfig } from '../agents/agents.js';
 import llm from '../models/llm.js';
 import { getEnabledToolSchemas, registry } from './tools.js';
 import { runAgentLoop } from './loop.js';
@@ -94,6 +95,58 @@ test('sandbox roster sends profiles only for the current agent and same sandbox 
   }
 });
 
+test('agent effort persists across reloads and resets on changing the default profile', async () => {
+  await config.set('agentsList', [
+    { id: 'agent-a', llmProfileId: PARENT_PROFILE },
+    { id: 'agent-b', llmProfileId: PARENT_PROFILE, reasoningEffort: 'invalid' },
+  ]);
+  await updateAgentConfig('agent-a', { reasoningEffort: 'high' });
+  await updateAgentConfig('agent-a', { runtimeMode: 'sandbox' });
+  await config.init();
+  assert.equal((await getAgent('agent-a')).reasoningEffort, 'high');
+  assert.equal((await getAgent('agent-b')).reasoningEffort, null);
+  await updateAgentConfig('agent-a', { llmProfileId: CHILD_PROFILE });
+  assert.equal((await getAgent('agent-a')).reasoningEffort, null);
+});
+
+test('agents sharing a sandbox profile keep separate effort settings and inherit profile or global defaults', async (t) => {
+  const sandboxUrl = 'https://sandbox.example';
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { href: 'https://app.example/' } } });
+  t.after(async () => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else delete globalThis.window;
+    await config.set('llm', null);
+    await llm.init();
+  });
+  await config.set('llm', {
+    schemaVersion: 2,
+    providers: { test: { type: 'openai', apiKey: 'test-key' } },
+    llms: {
+      [PARENT_PROFILE]: { providerId: 'test', model: 'gpt-5', reasoningEffort: 'medium' },
+      [CHILD_PROFILE]: { providerId: 'test', model: 'gpt-5-mini' },
+    },
+  });
+  await llm.init();
+  await config.set('reasoning.defaultEffort', 'low');
+  const shared = { runtimeMode: 'sandbox', sandboxUrl, llmProfileId: PARENT_PROFILE };
+  await config.set('agentsList', [
+    { ...shared, id: 'caller', reasoningEffort: 'high' },
+    { ...shared, id: 'own', reasoningEffort: 'low' },
+    { ...shared, id: 'inherit' },
+    { ...shared, id: 'first', llmProfileId: null, reasoningEffort: 'high' },
+  ]);
+  const caller = await getAgent('caller');
+  const { reasoningEffort } = llm.getRuntimeConfig(PARENT_PROFILE, caller);
+  assert.equal(reasoningEffort, 'high');
+  assert.equal(llm.getRuntimeConfig(CHILD_PROFILE, caller).reasoningEffort, 'low');
+  const { delegates } = await prepareSandboxToolConfig({ agentId: caller.id, sandboxUrl, llmProfileId: PARENT_PROFILE, reasoningEffort });
+  assert.deepEqual(delegates.map(({ id, modelConfig }) => [id, modelConfig?.reasoningEffort ?? null]), [
+    ['caller', null], ['own', 'low'], ['inherit', 'medium'], ['first', null],
+  ]);
+  assert.equal(llm.getActiveConfig(PARENT_PROFILE).reasoningEffort, 'medium');
+});
+
 test('spawn_agent results keep a larger model-context budget than regular tools', () => {
   const long = 'x'.repeat(60_000);
   const compactedDefault = compactToolResultForModel({ name: 'execute_command' }, long, { contextWindow: 200_000 });
@@ -169,14 +222,14 @@ test('a failed task no longer hides sibling results, and sub-agent usage is aggr
 
 test('a delegated agent uses its own configured model profile', async () => {
   await config.set('agentsList', [
-    { id: 'agent-alpha01', name: 'alpha', createdAt: new Date().toISOString(), llmProfileId: CHILD_PROFILE },
+    { id: 'agent-alpha01', name: 'alpha', createdAt: new Date().toISOString(), llmProfileId: CHILD_PROFILE, reasoningEffort: 'high' },
   ]);
   const capturedProfiles = [];
   llm.getActiveConfig = (profileId) => (profileId === CHILD_PROFILE
     ? { id: CHILD_PROFILE, configured: true, provider: 'anthropic', model: 'claude-test', contextWindow: 12_345 }
     : { id: null, configured: false });
-  llm.getLanguageModel = (profileId) => {
-    capturedProfiles.push(profileId);
+  llm.getLanguageModel = (profileId, agent) => {
+    capturedProfiles.push([profileId, agent.reasoningEffort]);
     return createTextModel('sub report');
   };
 
@@ -188,7 +241,7 @@ test('a delegated agent uses its own configured model profile', async () => {
   const spawnCall = result.toolCalls.find((toolCall) => toolCall.name === 'spawn_agent');
   assert.equal(spawnCall.status, 'completed');
   assert.match(spawnCall.result, /Agent alpha \(agent-alpha01\) completed\./);
-  assert.deepEqual(capturedProfiles, [CHILD_PROFILE]);
+  assert.deepEqual(capturedProfiles, [[CHILD_PROFILE, 'high']]);
 });
 
 test('tasks sharing one workspace run sequentially while distinct workspaces stay parallel', async () => {

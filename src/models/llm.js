@@ -1,4 +1,5 @@
 import config from '../config/config.js';
+import { agentReasoningEffort } from '../agents/agentModel.js';
 /**
  * Unified LLM Service for Cherry Agent.
  *
@@ -236,6 +237,11 @@ const llm = {
     return Object.values(llms).map(publicLlm);
   },
 
+  getReasoningEffort(llmId, agent) {
+    const override = agent?.reasoningEffort && agentReasoningEffort(agent, llmId, llm.getProfiles());
+    return override || getLlm(llmId)?.reasoningEffort || config.get('reasoning.defaultEffort') || null;
+  },
+
   getActiveProfileId() {
     return activeLlmId;
   },
@@ -244,7 +250,7 @@ const llm = {
    * Return the complete profile for execution in a user-selected remote
    * runtime. Callers must only send this over an authenticated HTTPS channel.
    */
-  getRuntimeConfig(llmId = activeLlmId) {
+  getRuntimeConfig(llmId = activeLlmId, agent) {
     const llmConfig = getLlm(llmId);
     const providerConfig = getProviderConfig(llmConfig?.providerId);
     const provider = providers[providerConfig?.type];
@@ -257,7 +263,7 @@ const llm = {
       apiKey: providerConfig.apiKey,
       baseUrl: providerConfig.baseUrl || provider.defaultBaseUrl || null,
       model,
-      reasoningEffort: llmConfig.reasoningEffort || config.get('reasoning.defaultEffort') || null,
+      reasoningEffort: llm.getReasoningEffort(llmId, agent),
       contextWindow: llmConfig.contextWindow || null,
     };
   },
@@ -267,7 +273,7 @@ const llm = {
    * API keys remain local to the browser and are never returned by
    * getActiveConfig(), which is safe to use for UI rendering.
    */
-  getLanguageModel(llmId = activeLlmId) {
+  getLanguageModel(llmId = activeLlmId, agent) {
     const llmConfig = getLlm(llmId);
     const providerConfig = getProviderConfig(llmConfig?.providerId);
     const provider = providers[providerConfig?.type];
@@ -289,7 +295,7 @@ const llm = {
       apiKey: providerConfig.apiKey,
       baseUrl: providerConfig.baseUrl || provider.defaultBaseUrl,
       model,
-      reasoningEffort: llmConfig.reasoningEffort || config.get('reasoning.defaultEffort') || null,
+      reasoningEffort: llm.getReasoningEffort(llmId, agent),
     });
   },
 
@@ -461,7 +467,7 @@ const llm = {
    */
   async completeSession(messages, opts = {}) {
     const result = streamText({
-      model: await llm.getLanguageModel(opts.llmProfileId),
+      model: opts.languageModel || await llm.getLanguageModel(opts.llmProfileId),
       messages: toModelMessages(opts.systemPrompt
         ? [{ role: 'system', content: opts.systemPrompt }, ...messages]
         : messages),

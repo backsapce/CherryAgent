@@ -1779,9 +1779,9 @@ function App() {
       remoteExecution = useRemoteRuntime;
       // Freeze the executable model/config at turn start. Settings changes in
       // another session must not retarget an already-started turn.
-      const languageModel = useRemoteRuntime ? null : await llm.getLanguageModel(llmProfileId);
+      const languageModel = useRemoteRuntime ? null : await llm.getLanguageModel(llmProfileId, agentConfig);
       const remoteModelConfig = useRemoteRuntime && !opts.resumeRunId
-        ? llm.getRuntimeConfig(llmProfileId)
+        ? llm.getRuntimeConfig(llmProfileId, agentConfig)
         : null;
       // Search credentials ride the same authenticated sandbox-run channel as
       // the model config, and only when web search is actually configured.
@@ -1824,6 +1824,7 @@ function App() {
           agentId: sessionAgentId,
           sandboxUrl,
           llmProfileId,
+          reasoningEffort: remoteModelConfig.reasoningEffort,
           signal: run.controller.signal,
         });
         assertRunActive();

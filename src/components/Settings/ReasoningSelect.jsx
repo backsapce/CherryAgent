@@ -5,7 +5,8 @@ import { useI18n } from '../../i18n/context';
 import config from '../../config/config';
 import { reasoningApi, resolveReasoningLevels } from '../../models/reasoning';
 
-export default function ReasoningSelect({ profile, onChange, defaultSetting = false }) {
+export default function ReasoningSelect({ profile, onChange, variant = 'toolbar', effort = profile?.reasoningEffort }) {
+  const defaultSetting = variant === 'default';
   const { t } = useI18n();
   const [capability, setCapability] = useState(null);
   const [defaultEffort, setDefaultEffort] = useState(() => config.get('reasoning.defaultEffort') || '');
@@ -26,11 +27,11 @@ export default function ReasoningSelect({ profile, onChange, defaultSetting = fa
   const levels = capability?.provider === provider && capability?.model === model && capability?.api === api
     ? capability.levels : [];
   if (!levels.length) return null;
-  const configuredValue = defaultSetting ? defaultEffort : profile?.reasoningEffort || '';
+  const configuredValue = defaultSetting ? defaultEffort : effort || '';
   const value = levels.includes(configuredValue) ? configuredValue : '';
   const title = t(defaultSetting ? 'llmSettings.defaultReasoningEffort' : 'llmSettings.reasoningEffort');
-  const valueLabel = value ? t(`llmSettings.reasoning_${value}`)
-    : t(defaultSetting ? 'llmSettings.reasoningAuto' : 'llmSettings.reasoningInherit');
+  const inheritLabel = t(defaultSetting ? 'llmSettings.reasoningAuto' : 'llmSettings.reasoningInherit');
+  const valueLabel = value ? t(`llmSettings.reasoning_${value}`) : inheritLabel;
   const handleChange = async (nextValue) => {
     setSaving(true);
     setError('');
@@ -42,31 +43,30 @@ export default function ReasoningSelect({ profile, onChange, defaultSetting = fa
     } catch (err) { setError(err.message); }
     finally { setSaving(false); }
   };
-  if (defaultSetting) {
-    return <div className="reasoning-selector reasoning-selector-default">
-      <span className="reasoning-selector-title">{title}</span>
-      <Select ariaLabel={title} title={`${title}: ${valueLabel}`} disabled={saving} value={value} onChange={handleChange}>
-        <option value="">{t('llmSettings.reasoningAuto')}</option>
-        {levels.map((level) => <option key={level} value={level}>{t(`llmSettings.reasoning_${level}`)}</option>)}
-      </Select>
-      {error && <span role="alert">{error}</span>}
-    </div>;
-  }
-  return <Select
-    className="reasoning-selector-toolbar"
+  const select = <Select
+    className={variant === 'toolbar' ? 'reasoning-selector-toolbar' : ''}
     ariaLabel={title}
     title={`${title}: ${valueLabel}`}
     disabled={saving}
     value={value}
     onChange={handleChange}
-    renderValue={() => (
+    renderValue={variant !== 'toolbar' ? undefined : () => (
       <span className="reasoning-selector-label">
         <span className="reasoning-selector-title">{title}</span>
         <span className="reasoning-selector-value">{valueLabel}</span>
       </span>
     )}
   >
-    <option value="">{t('llmSettings.reasoningInherit')}</option>
+    <option value="">{inheritLabel}</option>
     {levels.map((level) => <option key={level} value={level}>{t(`llmSettings.reasoning_${level}`)}</option>)}
   </Select>;
+  if (variant === 'agent') return <label>{title}{select}</label>;
+  if (defaultSetting) {
+    return <div className="reasoning-selector reasoning-selector-default">
+      <span className="reasoning-selector-title">{title}</span>
+      {select}
+      {error && <span role="alert">{error}</span>}
+    </div>;
+  }
+  return select;
 }

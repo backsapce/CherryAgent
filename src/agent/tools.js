@@ -953,11 +953,15 @@ registry.register({
     const { runAgentLoop } = await import('./loop.js');
     return spawnAgents(input, ctx, {
       agents: await listAgents(),
-      runAgent: (agent, options) => runAgentLoop({
-        ...options,
-        ...resolveSpawnProfile(agent, ctx),
-        agentUrl: ctx.agentUrl || null,
-      }),
+      runAgent: async (agent, options) => {
+        const profile = resolveSpawnProfile(agent, ctx);
+        return runAgentLoop({
+          ...options,
+          ...profile,
+          languageModel: await llm.getLanguageModel(profile.llmProfileId, agent),
+          agentUrl: ctx.agentUrl || null,
+        });
+      },
     });
   },
 });

@@ -1,4 +1,6 @@
 import ReasoningSelect from '../Settings/ReasoningSelect';
+import { agentReasoningEffort } from '../../agents/agentModel';
+import { listAgents, updateAgentConfig } from '../../agents/agents';
 import ModelProviderIcon from '../Icons/ModelProviderIcon';
 import { memo, forwardRef, lazy, Suspense, useImperativeHandle, useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
 import { useI18n } from '../../i18n/context';
@@ -1464,6 +1466,7 @@ const MessagePanel = forwardRef(({
   const assistantName = selectedAgent?.name || t('message.assistant');
   const assistantInitial = Array.from(assistantName)[0]?.toUpperCase() || 'V';
   const selectedLlmProfile = llmProfiles?.find((profile) => profile.id === activeLlmProfileId) || llmProfiles?.[0];
+  const agentEffort = agentReasoningEffort(selectedAgent, selectedLlmProfile?.id, llmProfiles);
   const selectedProvider = providers?.find((provider) => provider.id === selectedLlmProfile?.provider);
   const selectedLlmProviderLabel = selectedLlmProfile?.providerName
     || selectedProvider?.name
@@ -2397,7 +2400,14 @@ const MessagePanel = forwardRef(({
               )}
             </Select>
           </div>
-          <ReasoningSelect profile={selectedLlmProfile} onChange={onConfigureLLM} />
+          <ReasoningSelect
+            profile={selectedLlmProfile}
+            effort={agentEffort || selectedLlmProfile?.reasoningEffort}
+            onChange={agentEffort ? async ({ reasoningEffort }) => {
+              await updateAgentConfig(selectedAgent.id, { reasoningEffort });
+              await onAgentListChange?.(await listAgents());
+            } : onConfigureLLM}
+          />
         </div>
 
         <div className="header-buttons">

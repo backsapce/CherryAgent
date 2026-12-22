@@ -1,4 +1,5 @@
 import ReasoningSelect from './ReasoningSelect';
+import { agentDefaultProfile } from '../../agents/agentModel';
 import Select from '../Select/Select';
 import { useState, useRef, useEffect } from 'react';
 import { assertSecureAgentUrl, checkAgentAvailable, connectAgent } from '../../models/agent';
@@ -1310,7 +1311,7 @@ const Settings = ({
                       />
                       <p className="settings-hint">{t('llmSettings.contextWindowHint')}</p>
                       <ReasoningSelect
-                        defaultSetting
+                        variant="default"
                         profile={{ provider: selectedProviderConfig?.type, baseUrl: selectedProviderConfig?.baseUrl, model: settingsForm.model.trim() }}
                       />
                     </>
@@ -2447,6 +2448,12 @@ const Settings = ({
                                 ))}
                               </Select>
                             </label>
+                            <ReasoningSelect
+                              variant="agent"
+                              profile={agentDefaultProfile(agent, llmProfiles)}
+                              effort={agent.reasoningEffort}
+                              onChange={({ reasoningEffort }) => handleAgentDefaultChange(agent.id, { reasoningEffort })}
+                            />
                             {agent.runtimeMode === 'sandbox' && !agent.sandboxUrl && (
                               <span className="settings-error">{t('agentSettings.runtimeNeedsSandbox')}</span>
                             )}

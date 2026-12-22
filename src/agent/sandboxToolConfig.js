@@ -7,14 +7,13 @@ import { resolveAgentWsUrl } from '../models/agentConnection.js';
 import { MAX_SANDBOX_DELEGATES, MAX_SANDBOX_TOOL_CONFIG_BYTES, MAX_DELEGATE_IDENTITY_BYTES } from './spawnAgent.js';
 
 /** Snapshot only agents explicitly assigned to the same execution endpoint. */
-export async function prepareSandboxToolConfig({ agentId, sandboxUrl, llmProfileId, signal }) {
+export async function prepareSandboxToolConfig({ agentId, sandboxUrl, llmProfileId, reasoningEffort = null, signal }) {
   const disabledTools = [...getDisabledTools()];
   const delegates = [];
   if (disabledTools.includes('spawn_agent')) return { disabledTools, delegates };
   const endpoint = resolveAgentWsUrl(sandboxUrl);
   const encoder = new TextEncoder();
-  // The active profile is already sent as the caller config. Other profiles
-  // are sent only for agents explicitly configured to run on this sandbox.
+  // Only agents explicitly assigned to this sandbox may send another profile.
   const agents = (await listAgents()).filter((agent) => {
     if (agent.id === agentId) return true;
     if (agent.runtimeMode !== 'sandbox' || !agent.sandboxUrl || agent.sandboxUrl === E2B_AGENT_ID) return false;
@@ -27,9 +26,11 @@ export async function prepareSandboxToolConfig({ agentId, sandboxUrl, llmProfile
   if (agents.length > MAX_SANDBOX_DELEGATES) throw new Error('Too many agents configured for sandbox delegation.');
   for (const agent of agents) {
     signal?.throwIfAborted();
-    const profileId = agent.llmProfileId;
-    const modelConfig = profileId && profileId !== llmProfileId && llm.getActiveConfig(profileId).configured
-      ? llm.getRuntimeConfig(profileId)
+    const profileId = agent.llmProfileId && llm.getActiveConfig(agent.llmProfileId).configured
+      ? agent.llmProfileId : llmProfileId;
+    // The server reuses the caller's model when no delegate config is sent.
+    const modelConfig = profileId !== llmProfileId || llm.getReasoningEffort(profileId, agent) !== reasoningEffort
+      ? llm.getRuntimeConfig(profileId, agent)
       : null;
     const agentIdentity = agent.id !== agentId ? await readAgentAgentsFile(agent.id) : null;
     if (agentIdentity && encoder.encode(agentIdentity).length > MAX_DELEGATE_IDENTITY_BYTES) {

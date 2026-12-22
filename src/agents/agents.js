@@ -17,6 +17,7 @@
  */
 
 import config from '../config/config.js';
+import { normalizeReasoningEffort } from '../models/reasoning.js';
 import { notifyOpfsMutation, writeAgentAgentsFile, readAgentAgentsFile } from '../vfs/opfs.js';
 import { ROOT_DIR } from '../vfs/dataRoot.js';
 
@@ -29,6 +30,7 @@ function normalizeAgent(agent) {
     createdAt: agent.createdAt || new Date().toISOString(),
     updatedAtMs: Number.isFinite(agent.updatedAtMs) ? agent.updatedAtMs : null,
     llmProfileId: agent.llmProfileId || null,
+    reasoningEffort: normalizeReasoningEffort(agent.reasoningEffort),
     sandboxUrl: agent.sandboxUrl || null,
     runtimeMode: agent.runtimeMode === 'sandbox' ? 'sandbox' : 'browser',
   };
@@ -231,34 +233,23 @@ export async function updateAgentName(id, name) {
 /**
  * Update an agent's runtime defaults.
  * @param {string} id
- * @param {{ llmProfileId?: string|null, sandboxUrl?: string|null, runtimeMode?: 'browser'|'sandbox' }} patch
+ * @param {{ llmProfileId?: string|null, reasoningEffort?: string|null, sandboxUrl?: string|null, runtimeMode?: 'browser'|'sandbox' }} patch
  */
 export async function updateAgentConfig(id, patch) {
   const agents = await listAgents();
-  const updated = agents.map((a) => (
-    a.id === id
-      ? touchAgent({
-          ...a,
-          ...patch,
-          llmProfileId: Object.prototype.hasOwnProperty.call(patch, 'llmProfileId')
-            ? (patch.llmProfileId || null)
-            : a.llmProfileId,
-          sandboxUrl: Object.prototype.hasOwnProperty.call(patch, 'sandboxUrl')
-            ? (patch.sandboxUrl || null)
-            : a.sandboxUrl,
-          runtimeMode: Object.prototype.hasOwnProperty.call(patch, 'runtimeMode')
-            ? (patch.runtimeMode === 'sandbox' ? 'sandbox' : 'browser')
-            : a.runtimeMode,
-        })
-      : a
-  ));
+  const updated = agents.map((agent) => {
+    if (agent.id !== id) return agent;
+    const changedProfile = Object.hasOwn(patch, 'llmProfileId') && (patch.llmProfileId || null) !== agent.llmProfileId;
+    return touchAgent(agent, changedProfile ? { reasoningEffort: null, ...patch } : patch);
+  });
   await config.set('agentsList', updated);
 
   try {
     const wsDir = await getWorkspaceDir(id);
     const existing = await readJSON(wsDir, 'meta.json');
-    if (existing) {
-      await writeWorkspaceJSON(id, 'meta.json', touchAgent(existing, patch));
+    const saved = updated.find((agent) => agent.id === id);
+    if (existing && saved) {
+      await writeWorkspaceJSON(id, 'meta.json', saved);
     }
   } catch {
     // workspace may not exist yet

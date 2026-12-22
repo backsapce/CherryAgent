@@ -115,7 +115,10 @@ export async function runAgentLoop(opts) {
     llmProfileId: opts.llmProfileId,
     signal,
     autoSummarize: opts.autoSummarize !== false,
-    // Sandbox runs have the configured model but no browser/OPFS profiles.
+    // Use the same frozen model (including agent effort) for compaction.
+    ...(opts.languageModel && opts.runtimeMode !== 'sandbox' ? {
+      completeSummary: (messages, options) => llm.completeSession(messages, { ...options, languageModel: opts.languageModel }),
+    } : {}),
     ...(opts.runtimeMode === 'sandbox' && opts.languageModel ? {
       completeSummary: async (messages, { maxTokens, signal }) => (await generateText({
         model: opts.languageModel,
