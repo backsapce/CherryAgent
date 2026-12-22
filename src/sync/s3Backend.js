@@ -655,7 +655,7 @@ export function createS3Backend(config, dependencies = {}) {
     }));
   }
 
-  async function listObjects(prefix, options = {}) {
+  async function scanObjects(prefix, options, visit) {
     prefix = assertValidObjectKey(prefix, 'S3 object-listing prefix');
     const { ListObjectsV2Command } = await import('@aws-sdk/client-s3');
     const requestedMaxObjects = Number(options.maxObjects);
@@ -668,31 +668,26 @@ export function createS3Backend(config, dependencies = {}) {
       1000,
       Number.isFinite(requestedPageSize) ? Math.max(1, Math.floor(requestedPageSize)) : 1000
     );
-    const objects = [];
     const objectKeys = new Set();
     const continuationTokens = new Set();
     let continuationToken;
     do {
+      options.signal?.throwIfAborted();
       const response = await send(new ListObjectsV2Command({
         Bucket: bucket,
         Prefix: prefix,
-        MaxKeys: Math.min(maxKeys, maxObjects - objects.length),
+        MaxKeys: Math.min(maxKeys, maxObjects - objectKeys.size),
         ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
       }));
-      const objectsBeforePage = objects.length;
+      const objectsBeforePage = objectKeys.size;
       for (const item of response.Contents || []) {
         if (!item?.Key) continue;
         if (objectKeys.has(item.Key)) continue;
         objectKeys.add(item.Key);
-        objects.push({
-          key: item.Key,
-          etag: item.ETag ?? null,
-          size: normalizedContentLength(item.Size),
-          lastModified: normalizedLastModified(item.LastModified),
-        });
-        if (objects.length >= maxObjects) break;
+        visit(item);
+        if (objectKeys.size >= maxObjects) return { truncated: Boolean(response.IsTruncated) };
       }
-      if (!response.IsTruncated || objects.length >= maxObjects) break;
+      if (!response.IsTruncated) break;
       const nextContinuationToken = response.NextContinuationToken;
       if (!nextContinuationToken) {
         throw new Error('S3 object listing was truncated without a continuation token');
@@ -700,13 +695,37 @@ export function createS3Backend(config, dependencies = {}) {
       if (continuationTokens.has(nextContinuationToken)) {
         throw new Error('S3 object listing repeated a continuation token');
       }
-      if (objects.length === objectsBeforePage) {
+      if (objectKeys.size === objectsBeforePage) {
         throw new Error('S3 object listing made no object progress on a truncated page');
       }
       continuationTokens.add(nextContinuationToken);
       continuationToken = nextContinuationToken;
     } while (continuationToken);
+    return { truncated: false };
+  }
+
+  async function listObjects(prefix, options = {}) {
+    const objects = [];
+    await scanObjects(prefix, options, (item) => objects.push({
+      key: item.Key,
+      etag: item.ETag ?? null,
+      size: normalizedContentLength(item.Size),
+      lastModified: normalizedLastModified(item.LastModified),
+    }));
     return objects;
+  }
+
+  async function getStorageStats(prefix, options = {}) {
+    let totalBytes = 0;
+    let objectCount = 0;
+    let missingSize = false;
+    const { truncated } = await scanObjects(prefix, options, (item) => {
+      const size = normalizedContentLength(item.Size);
+      if (size == null) missingSize = true;
+      else totalBytes += size;
+      objectCount += 1;
+    });
+    return { totalBytes, objectCount, truncated, missingSize };
   }
 
   return {
@@ -780,6 +799,7 @@ export function createS3Backend(config, dependencies = {}) {
     putBytes,
 
     list: listObjects,
+    getStorageStats,
 
     delete: deleteObject,
   };

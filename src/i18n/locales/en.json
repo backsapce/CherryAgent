@@ -235,8 +235,11 @@
   "dataSettings": {
     "title": "Data Management",
     "desc": "Manage storage, export your sessions and settings, or restore a backup.",
-    "storageTitle": "Browser File System",
+    "storageTitle": "Local storage",
     "storageDesc": "Total CherryAgent data stored in this browser.",
+    "cloudStorageTitle": "Cloud storage",
+    "cloudStorageDesc": "Space used by all objects in the current sync folder.",
+    "storageObjects": "Objects: {count}",
     "storageLoading": "Calculating...",
     "storageError": "Unable to calculate storage size.",
     "storageFiles": "Files: {count}",

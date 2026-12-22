@@ -13,6 +13,7 @@ import { normalizeSessionCompression, SESSION_COMPRESSION_DAYS } from '../../vfs
 import config from '../../config/config';
 import {
   cancelPendingAutoSync,
+  getCloudDataStats,
   getSyncStatus,
   prepareSessionArchiveChange,
   pullSync,
@@ -105,6 +106,60 @@ function formatDataSize(bytes) {
   const maximumFractionDigits = exponent === 0 ? 0 : size >= 100 ? 0 : size >= 10 ? 1 : 2;
 
   return `${new Intl.NumberFormat(undefined, { maximumFractionDigits }).format(size)} ${units[exponent]}`;
+}
+
+function StorageCard({ stats, cloud = false }) {
+  const { t } = useI18n();
+  const Icon = cloud ? Cloud : HardDrive;
+  let size = '...';
+  let detail = t('dataSettings.storageLoading');
+  if (stats?.error) {
+    size = '--';
+    detail = t('dataSettings.storageError');
+  } else if (stats && !stats.loading) {
+    size = formatDataSize(stats.totalBytes);
+    if (stats.truncated || stats.missingSize) size = `≥ ${size}`;
+    detail = cloud
+      ? t('dataSettings.storageObjects', { count: stats.truncated ? `≥ ${stats.objectCount}` : stats.objectCount })
+      : t('dataSettings.storageFiles', { count: stats.fileCount });
+  }
+
+  return (
+    <div className="data-storage-card">
+      <div className="data-action-icon"><Icon width={24} height={24} /></div>
+      <div className="data-action-info">
+        <span className="data-action-title">
+          {t(cloud ? 'dataSettings.cloudStorageTitle' : 'dataSettings.storageTitle')}
+        </span>
+        <span className="data-action-desc">
+          {t(cloud ? 'dataSettings.cloudStorageDesc' : 'dataSettings.storageDesc')}
+        </span>
+      </div>
+      <div className="data-storage-metric" aria-live="polite">
+        <span className="data-storage-size">{size}</span>
+        <span className="data-storage-detail">{detail}</span>
+      </div>
+    </div>
+  );
+}
+
+function CloudStorageCard({ syncing }) {
+  const [stats, setStats] = useState(null);
+  useEffect(() => {
+    if (syncing) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    getCloudDataStats(config.get('sync'), { signal })
+      .then((result) => {
+        if (!signal.aborted) setStats(result);
+      })
+      .catch(() => {
+        if (!signal.aborted) setStats({ error: true });
+      });
+    return () => controller.abort();
+  }, [syncing]);
+
+  return <StorageCard cloud stats={stats} />;
 }
 
 function fileToAvatarDataUrl(file) {
@@ -1897,31 +1952,10 @@ const Settings = ({
                 </p>
               )}
 
-              <div className="data-storage-card">
-                <div className="data-action-icon">
-                  <HardDrive width={24} height={24} />
-                </div>
-                <div className="data-action-info">
-                  <span className="data-action-title">{t('dataSettings.storageTitle')}</span>
-                  <span className="data-action-desc">{t('dataSettings.storageDesc')}</span>
-                </div>
-                <div className="data-storage-metric" aria-live="polite">
-                  <span className="data-storage-size">
-                    {dataStorageStats.loading
-                      ? '...'
-                      : dataStorageStats.error
-                        ? '--'
-                        : formatDataSize(dataStorageStats.totalBytes)}
-                  </span>
-                  <span className="data-storage-detail">
-                    {dataStorageStats.loading
-                      ? t('dataSettings.storageLoading')
-                      : dataStorageStats.error
-                        ? t('dataSettings.storageError')
-                        : t('dataSettings.storageFiles', { count: dataStorageStats.fileCount })}
-                  </span>
-                </div>
-              </div>
+              <StorageCard stats={dataStorageStats} />
+              {config.get('sync.enabled') && (
+                <CloudStorageCard key={storageVersion} syncing={syncStatus.syncing} />
+              )}
 
               <div className="data-actions">
                 <div className="data-action-card">

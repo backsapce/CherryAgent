@@ -5177,6 +5177,13 @@ export function withSessionCompressionLock(operation) {
   return withBrowserSyncLock(syncConfig, () => withStateLock(operation));
 }
 
+export async function getCloudDataStats(syncConfig = getSyncConfig(), { signal } = {}) {
+  if (!syncConfig.enabled) return null;
+  const normalized = assertSyncConfigured(syncConfig);
+  // Count stored objects once, including shared payloads and sync metadata.
+  return syncBackendFactory(normalized).getStorageStats(objectKey(normalized, ''), { signal });
+}
+
 export async function testSyncConnection(syncConfig = getSyncConfig()) {
   syncConfig = assertSyncConfigured(syncConfig);
   if (

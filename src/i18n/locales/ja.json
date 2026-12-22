@@ -235,8 +235,11 @@
   "dataSettings": {
     "title": "データ管理",
     "desc": "ストレージの管理、セッションと設定のエクスポート、バックアップの復元ができます。",
-    "storageTitle": "ブラウザーファイルシステム",
+    "storageTitle": "ローカルストレージ",
     "storageDesc": "このブラウザーに保存されている CherryAgent データの合計です。",
+    "cloudStorageTitle": "クラウドストレージ",
+    "cloudStorageDesc": "現在の同期フォルダー内の全オブジェクトの合計サイズです。",
+    "storageObjects": "オブジェクト数: {count}",
     "storageLoading": "計算中...",
     "storageError": "ストレージサイズを計算できません。",
     "storageFiles": "ファイル数: {count}",

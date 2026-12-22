@@ -235,8 +235,11 @@
   "dataSettings": {
     "title": "数据管理",
     "desc": "管理存储空间、导出会话和设置，或从备份恢复数据。",
-    "storageTitle": "浏览器文件系统",
+    "storageTitle": "本地存储",
     "storageDesc": "此浏览器中存储的 CherryAgent 数据总量。",
+    "cloudStorageTitle": "云端存储",
+    "cloudStorageDesc": "当前同步目录中所有对象占用的空间。",
+    "storageObjects": "对象数：{count}",
     "storageLoading": "正在计算...",
     "storageError": "无法计算存储大小。",
     "storageFiles": "文件数：{count}",

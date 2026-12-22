@@ -710,6 +710,56 @@ test('object listing follows continuation tokens and normalizes metadata', async
   ]);
 });
 
+test('storage stats count distinct keys across pages without downloading payloads', async () => {
+  const client = new FakeClient(async (command) => {
+    assert.equal(command.constructor.name, 'ListObjectsV2Command');
+    assert.equal(command.input.Prefix, 'sync/');
+    if (!command.input.ContinuationToken) {
+      return {
+        Contents: [{ Key: 'sync/a', Size: 12 }],
+        IsTruncated: true,
+        NextContinuationToken: 'next',
+      };
+    }
+    return { Contents: [{ Key: 'sync/a', Size: 12 }, { Key: 'sync/b', Size: 8 }] };
+  });
+  const backend = createS3Backend(TEST_CONFIG, { client });
+  assert.deepEqual(await backend.getStorageStats('sync/'), {
+    objectCount: 2, totalBytes: 20, truncated: false, missingSize: false,
+  });
+  assert.deepEqual(await backend.getStorageStats('sync/', { maxObjects: 1 }), {
+    objectCount: 1, totalBytes: 12, truncated: true, missingSize: false,
+  });
+  assert.equal(client.commands.length, 3);
+});
+
+test('storage stats distinguish empty, unknown sizes and denied listings', async () => {
+  const client = new FakeClient(async (_command, index) => {
+    if (index === 0) return {};
+    if (index === 1) return { Contents: [{ Key: 'sync/a' }, { Key: 'sync/b', Size: 4 }] };
+    throw awsError('AccessDenied', 403);
+  });
+  const backend = createS3Backend(TEST_CONFIG, { client });
+  assert.deepEqual(await backend.getStorageStats('sync/'), {
+    objectCount: 0, totalBytes: 0, truncated: false, missingSize: false,
+  });
+  assert.deepEqual(await backend.getStorageStats('sync/', { maxObjects: 2 }), {
+    objectCount: 2, totalBytes: 4, truncated: false, missingSize: true,
+  });
+  await assert.rejects(backend.getStorageStats('sync/'), { name: 'AccessDenied' });
+});
+
+test('closing the storage view stops pagination', async () => {
+  const controller = new AbortController();
+  const client = new FakeClient(async () => {
+    controller.abort();
+    return { Contents: [{ Key: 'sync/a', Size: 1 }], IsTruncated: true, NextContinuationToken: 'next' };
+  });
+  const backend = createS3Backend(TEST_CONFIG, { client });
+  await assert.rejects(backend.getStorageStats('sync/', { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(client.commands.length, 1);
+});
+
 test('object listing clamps the first page to the requested object limit', async () => {
   let calls = 0;
   const client = new FakeClient(async (command) => {

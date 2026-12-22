@@ -1089,6 +1089,10 @@
   background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface-alt));
 }
 
+.data-storage-card + .data-storage-card {
+  margin-top: 8px;
+}
+
 .data-storage-metric {
   flex-shrink: 0;
   min-width: 120px;

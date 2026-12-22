@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { __syncInternals } from './syncManager.js';
+import { __syncInternals, getCloudDataStats } from './syncManager.js';
 
 const {
   assertManifestCommitSize,
@@ -31,6 +31,25 @@ const {
   validateRemoteManifest,
   yjsPath,
 } = __syncInternals;
+
+test('cloud usage only queries the enabled sync destination and its exact prefix', async (t) => {
+  const requests = [];
+  const stats = { objectCount: 3, totalBytes: 123, truncated: false, missingSize: false };
+  t.after(__syncInternals.setSyncBackendFactoryForTests((config) => ({
+    getStorageStats(prefix) {
+      requests.push([config.bucket, prefix]);
+      return stats;
+    },
+  })));
+  const config = {
+    bucket: 'my-bucket', prefix: '/my-folder/', accessKeyId: 'key', secretAccessKey: 'secret',
+  };
+  assert.equal(await getCloudDataStats({ ...config, enabled: false }), null);
+  await assert.rejects(getCloudDataStats({ enabled: true }), /bucket is not configured/);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await getCloudDataStats({ ...config, enabled: true }), stats);
+  assert.deepEqual(requests, [['my-bucket', 'my-folder/']]);
+});
 
 test('transfer scheduler limits parallel requests and keeps result order', async () => {
   let active = 0;
