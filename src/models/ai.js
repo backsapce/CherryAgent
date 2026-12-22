@@ -2,7 +2,7 @@ import { wrapLanguageModel } from 'ai';
 import { projectAssistantHistory } from '../agent/sessionHistory.js';
 import { resolveCustomOpenAiEndpoint } from './providers/custom-openai.js';
 import {
-  resolveReasoningLevels,
+  resolveReasoningCapabilities,
   reasoningProviderOptions,
   reasoningApi,
   summaryProviderOptions,
@@ -42,20 +42,20 @@ export async function createLanguageModel(config = {}) {
   const wantsEffort = Object.keys(effortOptions).length > 0;
   const wantsSummary = api === 'responses';
   if (!wantsEffort && !wantsSummary) return model;
-  let levelsPromise;
+  let capabilitiesPromise;
   return wrapLanguageModel({ model, middleware: {
     specificationVersion: 'v3',
-    ...(customResponses ? { wrapStream: streamCustomResponses } : {}),
+    ...(wantsSummary ? { wrapStream: streamResponses } : {}),
     async transformParams({ params }) {
       // Keep the fallback for this model instance, too: each step should not
       // wait for another request to an unavailable catalog.
-      const levels = await (levelsPromise ||= resolveReasoningLevels(config.provider, config.model, {
+      const { levels, summary } = await (capabilitiesPromise ||= resolveReasoningCapabilities(config.provider, config.model, {
         api,
         allowUnknown: customResponses && wantsEffort,
       }));
       const sources = [
         ...(wantsEffort && levels.includes(effort) ? [effortOptions] : []),
-        ...(wantsSummary && levels.length > 0 ? [summaryProviderOptions(optionProvider)] : []),
+        ...(wantsSummary && summary ? [summaryProviderOptions(optionProvider)] : []),
       ];
       // Merge the option sets per provider name so
       // summary options do not overwrite the effort options.
@@ -95,12 +95,19 @@ export async function createLanguageModel(config = {}) {
 // The SDK maps response.failed to a finish reason but omits the provider's
 // error. Surface it as a stream error rather than accepting partial output or
 // retrying an API failure as if it were an empty response.
-async function streamCustomResponses({ model, params }) {
+async function streamResponses({ model, params }) {
+  // The SDK only emits summary deltas. Some gateways send the public text
+  // exclusively on completion. Fill empty SDK segments before reasoning-end.
+  const emptySegments = new Set();
   const result = await model.doStream({ ...params, includeRawChunks: true });
   return {
     ...result,
     stream: result.stream.pipeThrough(new TransformStream({
       transform(part, controller) {
+        if (part.type === 'reasoning-start') emptySegments.add(part.id);
+        if (part.type === 'reasoning-end' || (part.type === 'reasoning-delta' && part.delta)) {
+          emptySegments.delete(part.id);
+        }
         if (part.type === 'raw') {
           const event = part.rawValue;
           if (event?.type === 'response.failed' || event?.type === 'error') {
@@ -108,6 +115,21 @@ async function streamCustomResponses({ model, params }) {
             controller.enqueue({ type: 'error', error: new Error(error.message || 'The Responses endpoint reported a stream failure.') });
             controller.terminate();
             return;
+          }
+          const emitSummary = (itemId, index, text) => {
+            const id = `${itemId}:${index ?? 0}`;
+            if (typeof text === 'string' && text && emptySegments.delete(id)) {
+              controller.enqueue({ type: 'reasoning-delta', id, delta: text });
+            }
+          };
+          if (event?.type === 'response.reasoning_summary_text.done') {
+            emitSummary(event.item_id, event.summary_index, event.text);
+          } else if (event?.type === 'response.reasoning_summary_part.done' && event.part?.type === 'summary_text') {
+            emitSummary(event.item_id, event.summary_index, event.part.text);
+          } else if (event?.type === 'response.output_item.done' && event.item?.type === 'reasoning' && Array.isArray(event.item.summary)) {
+            event.item.summary.forEach((entry, index) => {
+              if (entry?.type === 'summary_text') emitSummary(event.item.id, index, entry.text);
+            });
           }
           if (!params.includeRawChunks) return;
         }

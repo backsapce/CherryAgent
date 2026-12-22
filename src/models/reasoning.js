@@ -58,17 +58,23 @@ export function reasoningLevels(provider, model, info, { api } = {}) {
   return [];
 }
 
-export async function resolveReasoningLevels(provider, model, { allowUnknown = false, api } = {}) {
+export async function resolveReasoningLevels(provider, model, options) {
+  return (await resolveReasoningCapabilities(provider, model, options)).levels;
+}
+
+export async function resolveReasoningCapabilities(provider, model, { allowUnknown = false, api } = {}) {
   const supported = providerEfforts(provider, api);
-  if (!supported.length) return [];
-  // Private gateway aliases need an opt-in effort picker even without
-  // catalog metadata. With no selected effort, the request stays automatic.
-  const fallback = allowUnknown ? supported : [];
-  try {
-    const id = String(model || '').trim().replace(/^models\//, '');
-    const info = await findModelsDevModel(provider, id);
-    return info ? reasoningLevels(provider, id, info, { api }) : fallback;
-  } catch { return fallback; }
+  if (!supported.length) return { levels: [], summary: false };
+  const id = String(model || '').trim().replace(/^models\//, '');
+  const info = await findModelsDevModel(provider, id).catch(() => null);
+  if (info) return {
+    levels: reasoningLevels(provider, id, info, { api }),
+    summary: info.capabilities?.reasoning?.supported === true,
+  };
+  // A missing catalog entry should not suppress summaries for GPT reasoning
+  // models. Keep effort selection opt-in for unknown gateway aliases.
+  const gptReasoning = /^(?:openai\/)?gpt-[5-9](?:\.\d+)?(?:-|$)/i.test(id) && !/-chat(?:-|$)/i.test(id);
+  return { levels: allowUnknown ? supported : [], summary: allowUnknown || gptReasoning };
 }
 
 export function reasoningProviderOptions(provider, effort, { api } = {}) {

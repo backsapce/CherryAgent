@@ -170,3 +170,24 @@ test('custom Responses surfaces the gateway failure after partial output', async
     assert.equal(requests, 1);
   });
 });
+
+for (const source of ['delta', 'text.done', 'part.done', 'item.done']) {
+  test(`Responses displays a public summary once from ${source}`, async () => {
+    const reasoning = { type: 'reasoning', id: 'rs_test' };
+    const part = { type: 'summary_text', text: 'Check the input.' };
+    const ref = { item_id: reasoning.id, summary_index: 0, output_index: 0 };
+    const stream = [item('added', 0, reasoning)];
+    if (source === 'delta') stream.push({ ...ref, type: 'response.reasoning_summary_text.delta', delta: part.text });
+    if (source === 'delta' || source === 'text.done') stream.push({ ...ref, type: 'response.reasoning_summary_text.done', text: part.text });
+    if (source !== 'item.done') stream.push({ ...ref, type: 'response.reasoning_summary_part.done', part });
+    stream.push(item('done', 0, { ...reasoning, summary: [part], encrypted_content: 'opaque' }), ...text('msg_test', 'OK'));
+    await withFetch(async () => sse(stream), async () => {
+      const result = await runAgentLoop({
+        ...loopOptions, languageModel: await createLanguageModel(profile),
+        messages: [{ role: 'user', content: 'Check.' }], toolSchemas: [],
+      });
+      assert.equal(result.content, 'OK');
+      assert.equal(result.thinking, part.text);
+    });
+  });
+}

@@ -303,3 +303,11 @@ test('custom Responses can generate a summary with native options, and does not 
     assert.deepEqual(request.body.reasoning, reasoning);
   }
 });
+
+test('Responses requests GPT summaries when the catalog lacks the model', async () => {
+  const request = await stubFetchAndGenerate({
+    catalog: { openai: { models: {} } },
+    config: { provider: 'openai', apiKey: 'test', model: 'gpt-5.2' },
+  });
+  assert.deepEqual(request.body.reasoning, { summary: 'auto' });
+});
