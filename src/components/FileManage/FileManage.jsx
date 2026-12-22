@@ -8,6 +8,7 @@ import {
   normalizeShowHiddenFiles,
   SHOW_HIDDEN_FILES_CONFIG_PATH,
 } from '../../config/fileVisibility';
+import { subscribeCloudFiles } from '../../sync/sessionCloud.js';
 import { suspendAutoSync, waitForSyncIdle } from '../../sync/syncManager';
 import { enqueueStorageOperation } from '../Settings/storageOperationQueue';
 import { downloadBlobFile } from '../../utils/misc.js';
@@ -223,6 +224,10 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
       if (requestToken === refreshTokenRef.current) setLoading(false);
     }
   }, [activeAgentId, fileOps, fileSource, hydrateExpandedDirs, t]);
+
+  useEffect(() => {
+    if (show && fileSource === 'local') return subscribeCloudFiles(refreshTree);
+  }, [show, fileSource, refreshTree]);
 
   // Initial load when shown or source/trigger changes
   useEffect(() => {
@@ -453,7 +458,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
 
   const canDropItemOnDirectory = useCallback((item, targetPath) => {
     const targetDir = normalizeFileManagerPath(targetPath);
-    if (!item || item.source !== fileSource || !item.path) return false;
+    if (!item || item.cloudOnly || item.source !== fileSource || !item.path) return false;
 
     const sourcePath = normalizeFileManagerPath(item.path);
     const sourceParent = normalizeFileManagerPath(item.parentDir);
@@ -467,7 +472,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
   }, [fileSource]);
 
   const handleTreeDragStart = useCallback((e, item) => {
-    if (multiSelectMode || movingItem || !item.path) {
+    if (multiSelectMode || movingItem || item.cloudOnly || !item.path) {
       e.preventDefault();
       return;
     }
@@ -640,6 +645,13 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
   };
 
   const renderTreeNode = (node, depth = 0, parentDir = '', siblingNodes = []) => {
+    const cloudOnly = fileSource === 'local' && node.cloudOnly === true;
+    const cloudHint = cloudOnly ? t(node.type === 'directory' ? 'filemanage.cloudFolder' : 'filemanage.cloudOnly') : undefined;
+    const cloudBadge = cloudOnly && (
+      <span className="tree-cloud-badge" role="img" aria-label={cloudHint}>
+        <Cloud width={16} height={16} />
+      </span>
+    );
     if (node.type === 'directory') {
       const isExpanded = expandedDirs.has(node.id);
       const nodeParentDir = normalizeFileManagerPath(parentDir || node.parentDir || '');
@@ -657,6 +669,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
         && isOrphanedAgentWorkspace(nodeParentDir, node.name, agentIds);
       const selectableItem = {
         key: itemKey,
+        cloudOnly,
         name: node.name,
         parentDir: nodeParentDir,
         path: dirPath,
@@ -668,7 +681,8 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
           <div
             className="tree-item"
             aria-current={isCurrentWorkspace ? 'location' : undefined}
-            draggable={!multiSelectMode && !movingItem && node.id !== ROOT_ID}
+            title={cloudHint}
+            draggable={!cloudOnly && !multiSelectMode && !movingItem && node.id !== ROOT_ID}
             onDragStart={(e) => handleTreeDragStart(e, selectableItem)}
             onDragEnd={handleTreeDragEnd}
             onDragOver={(e) => handleDirectoryDragOver(e, dirPath)}
@@ -697,6 +711,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
             </button>
             <Folder className="tree-icon folder-icon" width={18} height={18} />
             {loadingDirs.has(node.id) && <Spinner className="tree-icon tree-spinner" width={18} height={18} />}
+            {cloudBadge}
             <span className="tree-label">{node.name}</span>
             {isExpanded && node.children?.length > 0 && <span className="tree-count">({node.children.length})</span>}
             {isCurrentWorkspace && <span className="tree-current-workspace-badge">{t('filemanage.currentWorkspace')}</span>}
@@ -724,6 +739,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
       const isImage = isImageFile(node.name);
       const selectableItem = {
         key: itemKey,
+        cloudOnly,
         name: node.name,
         parentDir: nodeParentDir,
         path: filePath,
@@ -733,7 +749,8 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
         <div key={node.id} className={`tree-node file-node ${isSelected ? 'selected' : ''} ${multiSelectMode ? 'multi-selectable' : ''} ${isMultiSelected ? 'multi-selected' : ''} ${isDragging ? 'dragging' : ''}`} style={{ paddingLeft: depth * 8 }}>
           <div
             className="tree-item file-item"
-            draggable={!multiSelectMode && !movingItem}
+            title={cloudHint}
+            draggable={!cloudOnly && !multiSelectMode && !movingItem}
             onDragStart={(e) => handleTreeDragStart(e, selectableItem)}
             onDragEnd={handleTreeDragEnd}
             onClick={(e) => {
@@ -755,6 +772,7 @@ const FileManage = ({ show, onClose, refreshTrigger, width, onWidthChange, sandb
           >
             <span className="tree-icon-spacer" />
             <File className="tree-icon file-icon" width={18} height={18} />
+            {cloudBadge}
             <span className="tree-label">{node.name}</span>
             {node.size && <span className="tree-size">{formatFileSize(node.size)}</span>}
             {(isSelected || isMultiSelected) && <span className="tree-selected-badge">✓</span>}

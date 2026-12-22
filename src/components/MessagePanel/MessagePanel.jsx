@@ -1346,6 +1346,8 @@ const MessagePanel = forwardRef(({
   streaming,
   stopping = false,
   inputDisabled = false,
+  sessionLoading,
+  retrySessionLoad,
   onStopStreaming,
   llmConfig,
   llmProfiles,
@@ -2426,7 +2428,14 @@ const MessagePanel = forwardRef(({
       </div>
 
       <div className="message-list" ref={messageListRef} onScroll={handleMessageListScroll} onClickCapture={handleHistoryImageClick}>
-        {messages.length === 0 ? (
+        {sessionLoading || retrySessionLoad ? (
+          <div className="message-empty" role={sessionLoading ? 'status' : 'alert'}>
+            <p>{t(sessionLoading ? 'message.sessionLoading' : 'message.sessionLoadFailed')}</p>
+            {!sessionLoading && <button type="button" className="session-load-retry" onClick={retrySessionLoad}>
+              {t('message.retryLoad')}
+            </button>}
+          </div>
+        ) : messages.length === 0 ? (
           <div className="message-empty">
             <div className="message-empty-icon">
               <MessageSquare width={48} height={48} />

@@ -289,6 +289,16 @@
   color: var(--color-text-secondary);
 }
 
+.tree-cloud-badge {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-right: 6px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background-color: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  color: var(--color-primary);
+}
+
 .tree-icon-spacer {
   width: 12px;
   flex-shrink: 0;

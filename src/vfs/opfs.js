@@ -28,6 +28,7 @@ import {
   isCompressedSessionBody,
   normalizeSessionCompression,
 } from './sessionCompression.js';
+import { addCloudFiles, cloudSessionId } from '../sync/sessionCloud.js';
 import { ROOT_DIR } from './dataRoot.js';
 
 const SYNC_DIR = '.sync';
@@ -56,6 +57,7 @@ const syncHooks = new Set();
 let sessionMetadataWriteSnapshot = null;
 const sessionMessageWriteSnapshots = new Map();
 const incompleteSessionViews = new WeakMap();
+const cloudSessionViews = new WeakMap();
 let sessionWriteCacheRoot = null;
 const agentWorkspaceMutationQueues = new Map();
 
@@ -71,6 +73,14 @@ function withAgentWorkspaceMutation(agentId, scope, operation) {
     }
   });
   return task;
+}
+
+// Ordinary session saves and cloud eviction share the same cross-tab lock.
+// The cloud transaction holds the sync lock first and never awaits a save.
+export function withSessionFileLock(id, operation) {
+  const locks = globalThis.navigator?.locks;
+  if (!locks?.request) return operation();
+  return locks.request(`${ROOT_DIR}:session:${id}`, { mode: 'exclusive' }, operation);
 }
 
 async function ensureSessionWriteCacheRoot(root) {
@@ -426,6 +436,7 @@ export async function deletePathNonRecursive(localPath, options = {}) {
     // Deliberately omit `recursive`: a concurrent file-to-directory change
     // with new descendants must never turn a sync deletion into data loss.
     await removeDirectoryEntry(dir, filename);
+    if (options.internal && options.preserveSessionView) return true;
     if (options.internal) invalidateSessionWriteSnapshot(normalizeLocalPath(localPath));
     else notifyOpfsMutation(localPath, 'delete');
     return true;
@@ -697,7 +708,8 @@ async function expandLocalSessionBodyText(filename, stored) {
   const body = parseHotFileBody(parsed);
   if (!body?.chunks.length) return JSON.stringify(parsed);
   const id = String(filename).replace(/\.json$/, '');
-  const { payloads } = await loadArchiveChunks(id, body.chunks);
+  const { payloads, missing } = await loadArchiveChunks(id, body.chunks);
+  if (missing.length) throw new Error(`Incomplete session during import: ${id}`);
   return JSON.stringify(mergeArchivedView(payloads, body.hotMessages));
 }
 
@@ -708,6 +720,9 @@ async function expandLocalSessionBodyText(filename, stored) {
 export async function writeIncomingText(dirHandle, filename, content, localPath, options = {}) {
   const path = (localPath || filename).replace(/^\/+|\/+$/g, '');
   let existingText = await readText(dirHandle, filename);
+  if (existingText == null && isSessionBodyPath(path)) {
+    existingText = await (await cloudBlob(path))?.text();
+  }
   const stored = existingText && isSessionBodyPath(path) ? parseJson(existingText) : null;
   if (isPlainObject(stored)) existingText = await expandLocalSessionBodyText(filename, stored);
   const result = mergeIncomingTextContent(existingText, content, path);
@@ -964,18 +979,61 @@ export async function saveSessionFolders(folders) {
   return records;
 }
 
+// Only the session and file-manager views project cloud files. Raw OPFS
+// operations (notably the sync scanner and storage stats) stay local-only.
+async function cloudIndex() {
+  let state;
+  try {
+    state = JSON.parse(await readPathText('.sync/state.json'));
+  } catch (error) {
+    if (!isMissingFileSystemEntry(error)) throw error;
+  }
+  const files = new Map();
+  for (const [path, entry] of Object.entries(state?.files || {})) {
+    if (entry?.cloud && !entry.deleted && cloudSessionId(path)) files.set(path, entry.cloud);
+  }
+  return { files, backendId: state?.backendId };
+}
+
+async function cloudBlob(path, index) {
+  if (!cloudSessionId(path)) return null;
+  index ||= await cloudIndex();
+  if (index.downloads?.has(path)) return index.downloads.get(path);
+  const ref = index.files.get(path);
+  if (!ref) return null;
+  const { readCloudSessionFile } = await import('../sync/syncManager.js');
+  return readCloudSessionFile(path, ref, index.backendId);
+}
+
+async function deleteCloudPaths(paths, index) {
+  if (!paths.length) return;
+  const { recordCloudSessionDeletion } = await import('../sync/syncManager.js');
+  await recordCloudSessionDeletion(paths, index.backendId);
+  notifyOpfsMutation(paths, 'delete');
+}
+
 /**
  * Read one session's hot file: either the historical bare message array or a
  * versioned envelope whose chunks list references sealed gzip archives.
  */
-async function readSessionHotBody(sessionDir, id) {
+async function readSessionHotBody(sessionDir, id, getIndex) {
   let parsed = await readSessionJSON(sessionDir, `${id}.json`);
-  const loadedPrimaryMessages = parsed !== MISSING_SESSION_JSON;
+  let index;
   if (parsed === MISSING_SESSION_JSON) {
+    index = await getIndex();
+    const file = await cloudBlob(`${SESSIONS_DIR}/${id}.json`, index);
+    if (file) parsed = JSON.parse(await file.text());
+  }
+  const loadedPrimaryMessages = parsed !== MISSING_SESSION_JSON;
+  if (!loadedPrimaryMessages) {
     const legacyDir = await getDirectory(LEGACY_MESSAGES_DIR);
     parsed = await readSessionJSON(legacyDir, `${id}.json`);
+    if (parsed === MISSING_SESSION_JSON) {
+      const file = await cloudBlob(`${LEGACY_MESSAGES_DIR}/${id}.json`, index);
+      if (file) parsed = JSON.parse(await file.text());
+    }
   }
-  return { parsed: await expandSessionBody(parsed), loadedPrimaryMessages };
+  return { parsed: await expandSessionBody(parsed), compressed: isCompressedSessionBody(parsed), loadedPrimaryMessages, index };
 }
 
 /**
@@ -985,7 +1043,7 @@ async function readSessionHotBody(sessionDir, id) {
  * skips with a warning instead of bricking the session load: its bytes stay
  * on disk for manual recovery and the next save re-plans the archive.
  */
-async function loadArchiveChunks(id, envelopeChunks) {
+async function loadArchiveChunks(id, envelopeChunks, index) {
   const payloads = [];
   const missing = [];
   if (!envelopeChunks.length) return { payloads, missing };
@@ -993,36 +1051,42 @@ async function loadArchiveChunks(id, envelopeChunks) {
   try {
     archiveDir = await getExistingDirectory(SESSIONS_DIR, id);
   } catch (error) {
-    if (isMissingFileSystemEntry(error)) return { payloads, missing: envelopeChunks };
-    throw error;
+    if (!isMissingFileSystemEntry(error)) throw error;
   }
   for (const entry of envelopeChunks) {
     const name = chunkFileName(entry.index);
-    let bytes;
-    try {
-      const handle = await archiveDir.getFileHandle(name);
-      bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
-    } catch (error) {
-      if (isMissingFileSystemEntry(error)) {
-        console.warn(`Session archive chunk ${SESSIONS_DIR}/${id}/${name} is missing; skipping`);
-        missing.push(entry);
-        continue;
+    let file;
+    if (archiveDir) {
+      try {
+        file = await (await archiveDir.getFileHandle(name)).getFile();
+      } catch (error) {
+        if (!isMissingFileSystemEntry(error)) throw error;
       }
-      throw error;
     }
+    const local = Boolean(file);
+    if (!file) {
+      index ||= await cloudIndex();
+      file = await cloudBlob(`${SESSIONS_DIR}/${id}/${name}`, index);
+    }
+    if (!file) {
+      missing.push(entry);
+      continue;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
     try {
       const chunkMessages = JSON.parse(await gunzipText(bytes));
       if (!Array.isArray(chunkMessages)) throw new Error('chunk body is not a JSON array');
       payloads.push(chunkMessages);
     } catch (error) {
+      if (!local) throw error;
       console.warn(`Session archive chunk ${SESSIONS_DIR}/${id}/${name} is unreadable; skipping`, error);
     }
   }
   return { payloads, missing };
 }
 
-async function readFullSessionMessages(sessionDir, id) {
-  const { parsed, loadedPrimaryMessages } = await readSessionHotBody(sessionDir, id);
+async function readFullSessionMessages(sessionDir, id, getIndex = cloudIndex) {
+  const { parsed, loadedPrimaryMessages, compressed, index } = await readSessionHotBody(sessionDir, id, getIndex);
   if (parsed === MISSING_SESSION_JSON) {
     return { messages: [], loadedPrimaryMessages: false, missing: [] };
   }
@@ -1033,9 +1097,14 @@ async function readFullSessionMessages(sessionDir, id) {
     }
     throw new Error(`Session messages for ${id} must contain a JSON array`);
   }
-  const { payloads, missing } = await loadArchiveChunks(id, body.chunks);
+  const { payloads, missing } = await loadArchiveChunks(id, body.chunks, index);
+  const path = `${loadedPrimaryMessages ? SESSIONS_DIR : LEGACY_MESSAGES_DIR}/${id}.json`;
+  const ref = index?.files.get(path);
+  if (ref && missing.length) throw new Error(`Incomplete cloud session: ${id}`);
   return {
+    cloud: ref && { path, hash: ref.hash, compressed, chunks: body.chunks.map((chunk) => chunkFileName(chunk.index)) },
     messages: mergeArchivedView(payloads, body.hotMessages),
+    compressed,
     loadedPrimaryMessages,
     missing,
   };
@@ -1105,7 +1174,17 @@ async function writeSessionBody(sessionDir, id, messages, baseline) {
   // files too: the envelope and chunks can be written independently by sync.
   const previousText = await readText(sessionDir, `${id}.json`);
   const stored = previousText ? JSON.parse(previousText) : null;
-  const compressed = isCompressedSessionBody(stored);
+  const loadedCloud = cloudSessionViews.get(baseline) || cloudSessionViews.get(before);
+  if (loadedCloud && previousText == null) {
+    // A failed/pending refresh can leave React editing an older cloud head.
+    // Preserve its draft in the recovery journal until it has been rebased.
+    const current = await cloudIndex();
+    if (current.files.get(loadedCloud.path)?.hash !== loadedCloud.hash) {
+      return { written, deleted, deferred: true };
+    }
+  }
+  const compressed = isCompressedSessionBody(stored)
+    || (previousText == null && (cached?.compressed || loadedCloud?.compressed));
   const previousBody = await expandSessionBody(stored);
   const existingBody = parseHotFileBody(previousBody);
   const existingChunks = new Map((existingBody?.chunks || []).map((entry) => [entry.index, entry]));
@@ -1178,6 +1257,11 @@ async function writeSessionBody(sessionDir, id, messages, baseline) {
     await writeSerializedJSON(sessionDir, `${id}.json`, content, { internal: true });
     written.push(hotPath);
   }
+  if (loadedCloud && previousText == null) {
+    for (const name of loadedCloud.chunks) {
+      if (!wantedNames.has(name)) deleted.push(`${SESSIONS_DIR}/${id}/${name}`);
+    }
+  }
   // Never remove chunks before publishing the envelope that stops referencing them.
   if (!chunkEntries.length) {
     deleted.push(...(await removeSessionArchiveDir(id)));
@@ -1192,6 +1276,7 @@ async function writeSessionBody(sessionDir, id, messages, baseline) {
     deleted,
     snapshot: ownedMessages ? {
       source: new globalThis.WeakRef(messages),
+      compressed,
       chunks: chunkEntries,
       archivedCount: offset + plan.archivedCount,
     } : null,
@@ -1216,17 +1301,27 @@ async function verifyArchivePrefix(archiveDir, chunks, existingChunks) {
 }
 
 /** Load one session's message body on demand. The App shares its immutable view. */
-export async function loadSessionMessages(sessionId, { immutable = false } = {}) {
+export async function loadSessionMessages(sessionId, { immutable = false, refreshCloud = true } = {}) {
   const root = await getRootDir();
   await ensureSessionWriteCacheRoot(root);
   const id = String(sessionId);
   const sessionDir = await getDirectory(SESSIONS_DIR);
-  const { messages, loadedPrimaryMessages, missing } = await readFullSessionMessages(sessionDir, id);
+  const getIndex = async () => {
+    const index = await cloudIndex();
+    const path = `${SESSIONS_DIR}/${id}.json`;
+    if (refreshCloud && index.files.has(path)) {
+      const { openCloudSession } = await import('../sync/syncManager.js');
+      index.downloads = await openCloudSession(path, index);
+    }
+    return index;
+  };
+  const { messages, loadedPrimaryMessages, missing, compressed, cloud } = await readFullSessionMessages(sessionDir, id, getIndex);
   const view = immutable ? immutableSessionData(messages) : messages;
+  if (cloud) cloudSessionViews.set(view, cloud);
   if (missing.length) incompleteSessionViews.set(view, missing);
   if (loadedPrimaryMessages && typeof globalThis.WeakRef === 'function' && isImmutableSessionData(view)) {
     // shortcut: freshly reopened archives plan once on their first edit; seed proofs on read if this is too slow.
-    sessionMessageWriteSnapshots.set(id, { source: new globalThis.WeakRef(view) });
+    sessionMessageWriteSnapshots.set(id, { source: new globalThis.WeakRef(view), compressed });
   }
   return view;
 }
@@ -1274,12 +1369,41 @@ export async function writeSessionRecoveryJournal({ baseline, sessions }) {
     sessions,
   };
   validateSessionRecoveryJournal(journal);
+  // A checkpoint already includes the last loaded messages. Associate only
+  // their known versions, never the current (possibly newer) sync state.
+  const cloudVersions = [];
+  for (const { id, messages } of baseline) {
+    const version = cloudSessionViews.get(messages);
+    if (version) cloudVersions.push({ id, hash: version.hash, compressed: version.compressed });
+  }
+  if (cloudVersions.length) journal.cloudVersions = cloudVersions;
   const text = JSON.stringify(journal);
   const byteLength = new TextEncoder().encode(text).byteLength;
   if (byteLength > SESSION_RECOVERY_MAX_BYTES) {
     throw sessionRecoveryError(`file exceeds the ${SESSION_RECOVERY_MAX_BYTES}-byte limit`);
   }
   await writePathText(SESSION_RECOVERY_FILE, text, { internal: true });
+}
+
+// Reuse an exact journal baseline for offline startup. A newer cloud head
+// must still be read and reconciled, never replaced by a stale checkpoint.
+export async function cloudRecoveryBodies(journal) {
+  const result = new Map();
+  if (!Array.isArray(journal?.cloudVersions)) return result;
+  const { files } = await cloudIndex();
+  const byId = new Map(journal.baseline.map(({ id, messages }) => [id, messages]));
+  for (const version of journal.cloudVersions) {
+    const messages = byId.get(version?.id);
+    if (!Array.isArray(messages)) continue;
+    const path = `${SESSIONS_DIR}/${version.id}.json`;
+    if (!version.hash || files.get(path)?.hash !== version.hash || await pathFileExists(path)) continue;
+    const view = immutableSessionData(messages);
+    const chunks = [...files.keys()].filter((name) => name.startsWith(`${SESSIONS_DIR}/${version.id}/`))
+      .map((name) => name.split('/').at(-1));
+    cloudSessionViews.set(view, { path, hash: version.hash, compressed: version.compressed === true, chunks });
+    result.set(version.id, view);
+  }
+  return result;
 }
 
 export async function clearSessionRecoveryJournal() {
@@ -1296,6 +1420,8 @@ export async function loadSessions() {
   const { sessions, loadedPrimaryIndex } = await loadSessionIndex(root);
   const sessionDir = await getDirectory(SESSIONS_DIR);
 
+  let cloudFiles;
+  const getIndex = () => (cloudFiles ||= cloudIndex());
   const loaded = new Array(sessions.length);
   let nextSessionIndex = 0;
   let loadError = null;
@@ -1310,7 +1436,7 @@ export async function loadSessions() {
         nextSessionIndex += 1;
         const session = sessions[index];
         try {
-          const { messages } = await readFullSessionMessages(sessionDir, String(session.id));
+          const { messages } = await readFullSessionMessages(sessionDir, String(session.id), getIndex);
           loaded[index] = { ...session, messages };
         } catch (error) {
           loadError ||= error;
@@ -1373,7 +1499,8 @@ export async function saveSessions(sessions, baseline = []) {
         const [id, messages] = messageEntries[index];
         try {
           if (messages === sessionMessageWriteSnapshots.get(id)?.source.deref()) continue;
-          const result = await writeSessionBody(sessionDir, id, messages, previousBodies.get(id));
+          const result = await withSessionFileLock(id, () =>
+            writeSessionBody(sessionDir, id, messages, previousBodies.get(id)));
           changedPaths.push(...result.written);
           deletedPaths.push(...result.deleted);
           if (result.deferred) deferredIds.push(id);
@@ -1430,6 +1557,8 @@ export async function deleteSession(sessions, sessionId) {
   }
 
   const remaining = [...remainingById.values()];
+  const index = await cloudIndex();
+  const cloudPaths = [...index.files.keys()].filter((path) => cloudSessionId(path) === String(sessionId));
 
   await writeJSON(
     root,
@@ -1466,6 +1595,7 @@ export async function deleteSession(sessions, sessionId) {
     console.warn(`Failed to clean deleted session archive ${sessionId}:`, error);
   }
 
+  await deleteCloudPaths(cloudPaths, index);
   sessionMetadataWriteSnapshot = JSON.stringify(remaining);
   sessionMessageWriteSnapshots.delete(String(sessionId));
   return remaining;
@@ -2191,6 +2321,10 @@ export async function loadFiles(dirName) {
     }
   }
 
+  if (!dirName || /^(sessions|messages)(\/|$)/.test(dirName)) {
+    addCloudFiles(children, dirName, (await cloudIndex()).files);
+  }
+
   // Return tree structure for root, array for subdirectories
   return dirName
     ? children
@@ -2216,7 +2350,9 @@ export async function saveFile(fileName, blob, dirName) {
     ? await getDirectory(...pathParts(dirName))
     : await getDirectory('files');
   const localPath = dirName === null ? fileName : dirName ? `${normalizeLocalPath(dirName)}/${fileName}` : `files/${fileName}`;
-  await writeText(dir, fileName, blob, { localPath });
+  const id = cloudSessionId(localPath);
+  const write = () => writeText(dir, fileName, blob, { localPath });
+  return id ? withSessionFileLock(id, write) : write();
 }
 
 /**
@@ -2239,11 +2375,19 @@ export async function deleteFile(fileName, category, isDirectory = false) {
       ? await getDirectory(...category.split('/').filter(Boolean))
       : await getDirectory('files');
 
-  await removeDirectoryEntry(dir, fileName, { recursive: isDirectory });
   const localPath = category === 'root' || category === null
     ? fileName
     : category ? `${normalizeLocalPath(category)}/${fileName}` : `files/${fileName}`;
-  notifyOpfsMutation(localPath, 'delete');
+  const index = /^(sessions|messages)(\/|$)/.test(localPath) ? await cloudIndex() : null;
+  const cloudPaths = index ? [...index.files.keys()].filter((path) =>
+    path === localPath || (isDirectory && path.startsWith(`${localPath}/`))) : [];
+  try {
+    await removeDirectoryEntry(dir, fileName, { recursive: isDirectory });
+  } catch (error) {
+    if (!cloudPaths.length || !isMissingFileSystemEntry(error)) throw error;
+  }
+  await deleteCloudPaths(cloudPaths, index);
+  if (!cloudPaths.includes(localPath)) notifyOpfsMutation(localPath, 'delete');
 }
 
 async function localEntryExists(dirHandle, name) {
@@ -2362,8 +2506,16 @@ export async function getFileBlob(fileName, category) {
       ? await getDirectory(...pathParts(category))
       : await getDirectory('files');
 
-  const fileHandle = await dir.getFileHandle(fileName);
-  return fileHandle.getFile();
+  try {
+    const fileHandle = await dir.getFileHandle(fileName);
+    return await fileHandle.getFile();
+  } catch (error) {
+    if (isMissingFileSystemEntry(error)) {
+      const cloud = await cloudBlob(`${category}/${fileName}`);
+      if (cloud) return cloud;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -2396,10 +2548,9 @@ export async function createDirectory(dirName, parentDirName) {
  * @returns {Promise<string>}
  */
 export async function readFileContent(fileName, dirName) {
+  if (cloudSessionId(`${dirName}/${fileName}`)) return (await getFileBlob(fileName, dirName)).text();
   const dir = dirName ? await getDirectory(...pathParts(dirName)) : await getRootDir();
-  const fileHandle = await dir.getFileHandle(fileName);
-  const file = await fileHandle.getFile();
-  return await file.text();
+  return (await (await dir.getFileHandle(fileName)).getFile()).text();
 }
 
 /**
@@ -2411,7 +2562,10 @@ export async function readFileContent(fileName, dirName) {
  */
 export async function saveFileContent(fileName, content, dirName) {
   const dir = dirName ? await getDirectory(...pathParts(dirName)) : await getRootDir();
-  await writeText(dir, fileName, content, { localPath: dirName ? `${normalizeLocalPath(dirName)}/${fileName}` : fileName });
+  const localPath = dirName ? `${normalizeLocalPath(dirName)}/${fileName}` : fileName;
+  const id = cloudSessionId(localPath);
+  const write = () => writeText(dir, fileName, content, { localPath });
+  return id ? withSessionFileLock(id, write) : write();
 }
 
 // ─── Memory Operations ────────────────────────────────────────────────────────

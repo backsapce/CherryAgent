@@ -403,6 +403,39 @@
   flex: 0 0 auto;
 }
 
+.sync-advanced {
+  margin-top: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 8px;
+}
+
+.sync-advanced summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-heading);
+}
+
+.sync-advanced .sync-archive-days {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-transform: none;
+}
+
+.sync-archive-days input[type="number"] {
+  width: 6em;
+  padding: 6px 8px;
+}
+
+.sync-advanced .settings-hint {
+  margin-top: 8px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .sync-actions {
   display: flex;
   flex-wrap: wrap;

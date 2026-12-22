@@ -144,12 +144,16 @@ export default function UsageTab({ agentList = [] }) {
             const session = queue[index];
             let messages = [];
             try {
-              messages = await loadSessionMessages(session.id);
+              // Only keep the fields used by aggregation. A cloud session may
+              // carry megabytes of images that must not linger in this cache.
+              const body = await loadSessionMessages(session.id, { refreshCloud: false });
+              messages = body.filter((message) => message?.usage).map(({ usage, runStartedAt, runFinishedAt }) =>
+                ({ usage, runStartedAt, runFinishedAt }));
+              cacheSessionBody(session.id, session.updatedAtMs, messages);
             } catch (err) {
               console.warn(`Usage tab: failed to load session ${session.id}:`, err);
             }
             if (cancelled) return;
-            cacheSessionBody(session.id, session.updatedAtMs, messages);
             loaded.push({ ...session, messages });
             completed += 1;
             setProgress({ done: completed, total: queue.length });

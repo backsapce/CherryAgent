@@ -7,6 +7,8 @@ const PHASE_LABEL_KEYS = {
   pull: 'syncSettings.progressPulling',
   push: 'syncSettings.progressPushing',
   commit: 'syncSettings.progressCommitting',
+  archive: 'syncSettings.progressArchiving',
+  restore: 'syncSettings.progressRestoring',
 };
 
 /** Percent (0-100), preferring transferred bytes; null when indeterminate. */

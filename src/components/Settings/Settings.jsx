@@ -14,6 +14,7 @@ import config from '../../config/config';
 import {
   cancelPendingAutoSync,
   getSyncStatus,
+  prepareSessionArchiveChange,
   pullSync,
   pushSync,
   subscribeSyncStatus,
@@ -23,6 +24,7 @@ import {
   testSyncConnection,
   waitForSyncIdle,
 } from '../../sync/syncManager';
+import { normalizeSessionArchive, subscribeCloudFiles } from '../../sync/sessionCloud.js';
 import { syncProgressDetail, syncProgressPercent } from '../../sync/progress';
 import {
   normalizeProviderPreset,
@@ -208,6 +210,8 @@ const Settings = ({
   const [dataMessage, setDataMessage] = useState(null);
   const [sessionCompression, setSessionCompression] = useState(readSessionCompression);
   const [compressionSaving, setCompressionSaving] = useState(false);
+  const [cloudVersion, setCloudVersion] = useState(0);
+  useEffect(() => subscribeCloudFiles(() => setCloudVersion((v) => v + 1)), []);
   const [dataStorageStats, setDataStorageStats] = useState({
     loading: false,
     error: null,
@@ -266,6 +270,7 @@ const Settings = ({
     clearSecretAccessKey: false,
     forcePathStyle: false,
     bucketEndpoint: false,
+    sessionArchive: { enabled: false, days: 15 },
     autoOnStart: false,
     autoIntervalMinutes: '',
     maxConcurrentRequests: '4',
@@ -501,7 +506,7 @@ const Settings = ({
     return () => {
       canceled = true;
     };
-  }, [show, settingsTab, storageVersion, compressionStatus]);
+  }, [show, settingsTab, storageVersion, compressionStatus, cloudVersion]);
 
   const handleToolToggle = async (toolName, enabled) => {
     await setToolEnabled(toolName, enabled);
@@ -542,6 +547,7 @@ const Settings = ({
         savedSync.forcePathStyle
       ),
       bucketEndpoint: Boolean(savedSync.bucketEndpoint),
+      sessionArchive: normalizeSessionArchive(savedSync.sessionArchive),
       autoOnStart: Boolean(savedSync.autoOnStart),
       autoIntervalMinutes: savedSync.autoIntervalMinutes != null ? String(savedSync.autoIntervalMinutes) : '',
       maxConcurrentRequests: savedSync.maxConcurrentRequests != null ? String(savedSync.maxConcurrentRequests) : '4',
@@ -950,12 +956,24 @@ const Settings = ({
     return manifestModeChangeLocked(saved, candidate);
   };
 
+  const updateSessionArchive = (patch) => setSyncForm((form) => ({
+    ...form,
+    sessionArchive: { ...form.sessionArchive, ...patch },
+  }));
+  const archiveDaysText = String(syncForm.sessionArchive.days).trim();
+  const archiveDays = Number(archiveDaysText);
+  const archiveDaysValid = /^\d+$/.test(archiveDaysText) && Number.isSafeInteger(archiveDays);
+
   const syncConfigFromForm = () => {
     const saved = config.get('sync') || {};
     const intervalText = String(syncForm.autoIntervalMinutes).trim();
     const interval = Number(intervalText);
     const concurrencyText = String(syncForm.maxConcurrentRequests).trim();
     const concurrency = Number(concurrencyText);
+    const archiveEnabled = syncForm.enabled && syncForm.sessionArchive.enabled;
+    if (archiveEnabled && !archiveDaysValid) {
+      throw new Error(t('syncSettings.sessionArchiveDaysInvalid'));
+    }
     const providerPreset = normalizeProviderPreset(syncForm.providerPreset);
     const next = {
       ...saved,
@@ -977,6 +995,10 @@ const Settings = ({
         : (syncForm.sessionToken || saved.sessionToken || ''),
       forcePathStyle: Boolean(syncForm.forcePathStyle),
       bucketEndpoint: Boolean(syncForm.bucketEndpoint),
+      sessionArchive: {
+        enabled: archiveEnabled,
+        days: archiveDaysValid ? archiveDays : normalizeSessionArchive(saved.sessionArchive).days,
+      },
       autoOnStart: Boolean(syncForm.autoOnStart),
       autoIntervalMinutes: intervalText && Number.isFinite(interval) && interval >= 0 ? Math.floor(interval) : null,
       maxConcurrentRequests: concurrencyText && Number.isFinite(concurrency) && concurrency >= 1
@@ -1036,12 +1058,16 @@ const Settings = ({
   };
 
   const handleSaveSync = async () => {
+    setSyncBusy('save');
     setSyncMessage(null);
     try {
       let next = syncConfigFromForm();
       if (next.enabled) next = validatedSyncConfigForStorage(next);
       if (next.enabled) await requestStorageProtection();
-      await enqueueStorageOperation(() => config.set('sync', next));
+      await runWithStorageBarrier(async () => {
+        await prepareSessionArchiveChange(next);
+        await config.set('sync', next);
+      });
       setSyncForm((form) => ({
         ...form,
         secretAccessKey: '',
@@ -1052,6 +1078,8 @@ const Settings = ({
       setSyncMessage({ type: 'success', text: t('syncSettings.saveSuccess') });
     } catch (err) {
       setSyncMessage({ type: 'error', text: t('syncSettings.actionFailed', { error: err.message }) });
+    } finally {
+      setSyncBusy(null);
     }
   };
 
@@ -1063,6 +1091,7 @@ const Settings = ({
       await requestStorageProtection();
       const result = await runWithStorageBarrier(async () => {
         try {
+          await prepareSessionArchiveChange(next);
           await config.set('sync', next);
           // The config mutation re-arms the normal auto-sync debounce. This
           // explicit action already defines its direction (including Test/Pull),
@@ -2116,7 +2145,14 @@ const Settings = ({
                 <input
                   type="checkbox"
                   checked={syncForm.enabled}
-                  onChange={(e) => setSyncForm((f) => ({ ...f, enabled: e.target.checked }))}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setSyncForm((form) => ({
+                      ...form,
+                      enabled,
+                      sessionArchive: enabled ? form.sessionArchive : { ...form.sessionArchive, enabled: false },
+                    }));
+                  }}
                 />
                 <span>{t('syncSettings.enabled')}</span>
               </label>
@@ -2335,6 +2371,37 @@ const Settings = ({
               </Select>
               <p className="settings-hint">{t('syncSettings.manifestModeHint')}</p>
 
+              {syncForm.enabled && (
+                <details className="sync-advanced">
+                  <summary>{t('syncSettings.advanced')}</summary>
+                  <label className="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={syncForm.sessionArchive.enabled}
+                      onChange={(e) => updateSessionArchive({ enabled: e.target.checked })}
+                    />
+                    <span>{t('syncSettings.sessionArchive')}</span>
+                  </label>
+                  <label className="sync-archive-days">
+                    {t('syncSettings.sessionArchiveDays')}
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      inputMode="numeric"
+                      disabled={!syncForm.sessionArchive.enabled}
+                      value={syncForm.sessionArchive.days}
+                      onChange={(e) => updateSessionArchive({ days: e.target.value })}
+                      aria-invalid={syncForm.sessionArchive.enabled && !archiveDaysValid}
+                    />
+                  </label>
+                  {syncForm.sessionArchive.enabled && !archiveDaysValid && (
+                    <p className="settings-error" role="alert">{t('syncSettings.sessionArchiveDaysInvalid')}</p>
+                  )}
+                  <p className="settings-hint">{t('syncSettings.sessionArchiveHint')}</p>
+                </details>
+              )}
+
               <div className="sync-actions">
                 <button className="settings-secondary" disabled={Boolean(syncBusy)} onClick={() => runSyncAction('test', testSyncConnection)}>
                   <Plug width={16} height={16} />
@@ -2375,7 +2442,7 @@ const Settings = ({
 
               <div className="settings-actions">
                 <button className="settings-cancel" onClick={onClose}>{t('settings.cancel')}</button>
-                <button className="settings-save" onClick={handleSaveSync}>{t('settings.save')}</button>
+                <button className="settings-save" disabled={Boolean(syncBusy)} onClick={handleSaveSync}>{t('settings.save')}</button>
               </div>
             </div>
           )}

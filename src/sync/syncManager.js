@@ -1,4 +1,5 @@
 import config from '../config/config.js';
+import { cloudSessionId, normalizeSessionArchive, notifyCloudFilesChanged, sessionArchivePolicy } from './sessionCloud.js';
 import { randomId } from '../utils/misc.js';
 import {
   deleteEmptyPathTree,
@@ -12,12 +13,13 @@ import {
   readPathText,
   registerOpfsSyncHook,
   withDirectoryHandleCache,
+  withSessionFileLock,
   writePathBlob,
   writePathBytes,
   writePathText,
 } from '../vfs/opfs.js';
 import { compressSessionBody, expandSessionBody, isCompressedSessionBody } from '../vfs/sessionCompression.js';
-import { fingerprintString, mergeArchivedView, parseHotFileBody } from '../vfs/sessionArchive.js';
+import { chunkFileName, fingerprintString, mergeArchivedView, parseHotFileBody } from '../vfs/sessionArchive.js';
 import {
   createS3Backend,
   isConditionalRequestUnsupported,
@@ -183,6 +185,7 @@ export function subscribeSyncStatus(listener) {
 
 function statsChangedLocal(stats) {
   return Boolean(stats && (
+    stats.cloudUpdated > 0 ||
     stats.downloaded > 0 ||
     stats.merged > 0 ||
     stats.deleted > 0
@@ -800,6 +803,7 @@ function entryRevision(entry = {}) {
 function buildRemoteTombstoneState(previous, deletionEntry) {
   return {
     ...(previous || {}),
+    ...(previous?.cloud ? { cloud: undefined } : {}),
     deleted: true,
     deletedAt: deletionEntry.deletedAt || nowIso(),
     remoteDeleted: true,
@@ -1133,7 +1137,12 @@ async function loadState(syncConfig = getSyncConfig()) {
   const persistedSnapshot = state === fallback ? null : stateContentSnapshot(state);
 
   const backendId = syncBackendIdentity(syncConfig);
-  if (state.backendId && state.backendId !== backendId) return fallback;
+  if (state.backendId && state.backendId !== backendId) {
+    if (Object.values(state.files).some((entry) => entry.cloud && !entry.deleted)) {
+      throw new Error('Restore cloud sessions before switching sync destinations.');
+    }
+    return fallback;
+  }
 
   const credentialScope = syncCredentialScope(syncConfig);
   const credentialsChanged = Boolean(
@@ -1162,6 +1171,10 @@ async function loadState(syncConfig = getSyncConfig()) {
       if (!entry || entry.restored || (entry.deleted && entry.remoteDeleted)) continue;
       if (entry.deleted) {
         localFiles[path] = { ...entry, remoteDeleted: false };
+        continue;
+      }
+      if (entry.cloud) {
+        localFiles[path] = entry;
         continue;
       }
       localFiles[path] = {
@@ -1247,6 +1260,14 @@ function withStateLock(fn) {
   return run;
 }
 
+export function recordCloudSessionDeletion(paths, backendId) {
+  const syncConfig = getSyncConfig();
+  if (syncBackendIdentity(syncConfig) !== backendId) {
+    throw new Error('Cannot delete a session from a different sync destination.');
+  }
+  return rememberDeletedPaths(paths, syncConfig);
+}
+
 function rememberDeletedPaths(paths, syncConfig = getSyncConfig()) {
   return withBrowserSyncLock(syncConfig, () => withStateLock(async () => {
       const state = await loadState(syncConfig);
@@ -1265,8 +1286,7 @@ function rememberDeletedPaths(paths, syncConfig = getSyncConfig()) {
         };
       }
       await saveState(state, syncConfig);
-    }))
-    .catch((err) => console.warn('Failed to record local delete for sync:', err));
+    }));
 }
 
 function rememberRestoredPaths(paths, { compression = false } = {}) {
@@ -1467,7 +1487,11 @@ function structuredPayloadReadLimit(payloadSize) {
   return Math.min(MAX_REMOTE_PAYLOAD_BYTES, declaredSize);
 }
 
-async function readStructuredBase(path, syncConfig) {
+async function readStructuredBase(path, syncConfig, cloud) {
+  if (cloud) {
+    const file = await cloudFile(syncBackendFactory(syncConfig), syncConfig, path, cloud);
+    return JSON.parse(await file.text());
+  }
   const canonicalPath = await structuredBasePath(path, syncConfig);
   for (const basePath of await structuredBaseCandidatePaths(path, syncConfig)) {
     let bytes;
@@ -1514,6 +1538,7 @@ function makeDeleteEntry(previous = {}, revisionBy = null) {
     : nextEntryRevision(previous);
   return {
     deleted: true,
+    ...(previous.cloud ? { cloud: undefined } : {}),
     deletedAt: previous.deletedAt || nowIso(),
     updatedAt: nowIso(),
     hash: previous.hash || null,
@@ -3472,7 +3497,7 @@ async function applyRemoteFile(
         deletedAgentIds,
         deletedLlmRecords
       );
-      const baseData = await readStructuredBase(path, syncConfig);
+      const baseData = await readStructuredBase(path, syncConfig, options.cloud);
       finalSyncData = await mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
         localUpdatedAt: localEntry.lastModified,
         remoteUpdatedAt: Date.parse(entry.updatedAt || 0),
@@ -3490,7 +3515,7 @@ async function applyRemoteFile(
       return { conflict: true };
     }
     await writePathText(path, content, { internal: true });
-    await writeStructuredBase(path, remoteData, syncConfig);
+    if (!options.cloudBase) await writeStructuredBase(path, remoteData, syncConfig);
     return {
       merged,
       remoteHash,
@@ -3698,6 +3723,207 @@ function preferLocalPathNamespaces(manifestFiles, stateFiles, local) {
   return remotePathsToRemove.size;
 }
 
+// A cloud entry is a durable pointer to one immutable, verified version. Keep
+// it outside the sync manifest: each device may have a different local cache.
+function cloudReference(path, entry, syncConfig) {
+  if (!cloudSessionId(path) || !entry || entry.deleted || entry.restored
+    || !entry.hash || entry.hashType !== 'content' || entry.size == null) return null;
+  const { size, hash, updatedAt } = entry;
+  if (isSessionMessagesPath(path)) {
+    if (!entry.structured || structuredCandidateEntries(entry).length !== 1
+      || entry.payloadSize == null || !matchesContentAddressedKey(
+        syncConfig, 'yjs', path, entry.payloadHash, entry.yjsKey
+      )) return null;
+    return { structured: true, size, hash, updatedAt, hashType: 'content',
+      payloadSize: entry.payloadSize, payloadHash: entry.payloadHash, yjsKey: entry.yjsKey };
+  }
+  if (entry.structured || !matchesContentAddressedKey(syncConfig, 'objects', path, hash, entry.objectKey)) return null;
+  return { structured: false, size, hash, updatedAt, hashType: 'content', objectKey: entry.objectKey };
+}
+
+async function cloudFile(backend, syncConfig, path, reference) {
+  // Pointers live on disk, so validate them again before any network access.
+  const ref = cloudReference(path, reference, syncConfig);
+  if (!ref) throw new Error(`Invalid archived session reference: ${path}`);
+  validateRemoteManifest({ version: 2, integrityVersion: 3, files: { [path]: ref } }, syncConfig);
+  let content;
+  if (ref.structured) {
+    const { data } = await readRemoteStructuredData(backend, syncConfig, path, ref);
+    content = formatStructuredContent(path, data);
+  } else {
+    content = await backend.getBytes(ref.objectKey, { maxBytes: ref.size });
+    if (!content || content.byteLength !== ref.size || await hashBytes(content) !== ref.hash) {
+      throw new Error(`Missing or corrupt archived session chunk: ${path}`);
+    }
+  }
+  return new File([content], path.split('/').at(-1), { lastModified: Date.parse(ref.updatedAt) || 0 });
+}
+
+export async function readCloudSessionFile(path, ref, backendId) {
+  const syncConfig = assertSyncConfigured(getSyncConfig());
+  if (syncBackendIdentity(syncConfig) !== backendId) {
+    throw new Error('The archived session belongs to a different sync destination.');
+  }
+  return cloudFile(syncBackendFactory(syncConfig), syncConfig, path, ref);
+}
+
+// Resolve only this conversation against the current remote manifest on open.
+// Pin its chunks to the same snapshot and advance the local merge base only
+// after every referenced payload has been read successfully. Bulk operations
+// (such as ZIP export) use the already synchronized snapshot instead.
+export async function openCloudSession(path, index) {
+  const syncConfig = assertSyncConfigured(getSyncConfig());
+  if (syncBackendIdentity(syncConfig) !== index.backendId) throw new Error('Cloud session destination changed');
+  const backend = syncBackendFactory(syncConfig);
+  return withBrowserSyncLock(syncConfig, () => withStateLock(async () => {
+    const state = await loadState(syncConfig);
+    if (!state.files[path]?.cloud || state.files[path].deleted || await pathFileExists(path)) {
+      throw new Error('Session changed while opening. Retry.');
+    }
+    const { manifest } = await loadRemoteManifest(backend, syncConfig, state);
+    const files = new Map();
+    const read = async (name) => {
+      const entry = manifest.files[name];
+      const ref = cloudReference(name, entry, syncConfig);
+      if (!ref || findDeletedAncestor(manifest.files, name) || state.files[name]?.deleted) {
+        throw new Error(`Cloud session changed or requires sync: ${name}`);
+      }
+      const file = await cloudFile(backend, syncConfig, name, ref);
+      files.set(name, file);
+      index.files.set(name, ref);
+      state.files[name] = cloudState(entry, ref);
+      return file;
+    };
+    const file = await read(path);
+    const body = parseHotFileBody(await expandSessionBody(JSON.parse(await file.text()), MAX_REMOTE_PAYLOAD_BYTES));
+    if (!body) throw new Error(`Invalid cloud session: ${path}`);
+    for (const { index: ordinal } of body.chunks) {
+      const name = `sessions/${cloudSessionId(path)}/${chunkFileName(ordinal)}`;
+      if (!await pathFileExists(name)) await read(name);
+    }
+    await saveState(state, syncConfig);
+    return files;
+  }));
+}
+
+async function readSessionIndexForArchive() {
+  const sessions = await readJsonPath('session.json', []);
+  if (!Array.isArray(sessions)) throw new Error('Invalid session index for cloud archive.');
+  return sessions;
+}
+
+async function pullArchivePolicy(syncConfig, backend, manifest, local, cache, cacheableKeys) {
+  if (!syncConfig.enabled || !syncConfig.sessionArchive?.enabled) return () => false;
+  const index = manifest.files['session.json'];
+  const sessions = await readSessionIndexForArchive();
+  if (index?.structured && !index.deleted && index.hash !== local.get('session.json')?.hash) {
+    // New devices need creation times before scheduling body downloads. Reuse
+    // the same verified index payload when the regular pull applies it.
+    for (const candidate of structuredCandidateEntries(index)) cacheableKeys.add(candidate.yjsKey);
+    const remote = await readRemoteStructuredData(backend, syncConfig, 'session.json', index, cache, cacheableKeys);
+    if (Array.isArray(remote?.data)) return sessionArchivePolicy(syncConfig, remote.data);
+  }
+  return sessionArchivePolicy(syncConfig, sessions);
+}
+
+function cloudState(entry, cloud) {
+  return {
+    cloud, hash: entry.hash, size: entry.size, remoteHash: entry.hash,
+    remoteUpdatedAt: entry.updatedAt || null, remoteRevision: entryRevision(entry),
+    remoteFingerprint: remoteEntryFingerprint(entry), deleted: false,
+  };
+}
+
+// The manifest commit and the durable local pointer must both precede removal.
+// A crash between those steps leaves a normal local copy, never a tombstone.
+async function archiveCommittedSessions(syncConfig, runtime, stats) {
+  if (!syncConfig.enabled || !syncConfig.sessionArchive?.enabled) return;
+  const { state, remote, local } = runtime;
+  const eligible = sessionArchivePolicy(syncConfig, await readSessionIndexForArchive());
+  const removals = [];
+  for (const path of local.keys()) {
+    if (!eligible(path)) continue;
+    const entry = remote.manifest.files[path];
+    const previous = state.files[path];
+    const ref = cloudReference(path, entry, syncConfig);
+    if (!ref || !previous || previous.deleted || previous.hash !== entry.hash
+      || remoteEntryChanged(entry, previous)) continue;
+    removals.push([path, ref]);
+  }
+  if (!removals.length) return;
+  // An old manifest can outlive its objects (bucket lifecycle, manual
+  // cleanup). Verify them before releasing any local copy. Fresh uploads
+  // already have a successful PUT for these exact bytes in this transaction.
+  const budget = { weightOf: ([, ref]) => ref.size, maxWeight: hashByteBudget() };
+  let completed = 0;
+  const total = removals.length * 2;
+  setSyncProgress({ phase: 'archive', done: 0, total });
+  await mapWithConcurrency(removals, async ([path, ref]) => {
+    if (!runtime.uploadedPayloadKeys?.has(ref.yjsKey || ref.objectKey)) {
+      await cloudFile(runtime.backend, syncConfig, path, ref);
+    }
+    setSyncProgress({ phase: 'archive', done: ++completed, total });
+  }, maxConcurrentRequestsForEntries(syncConfig, removals.map(([, ref]) => ref)), budget);
+  for (const [path, ref] of removals) state.files[path] = cloudState(remote.manifest.files[path], ref);
+  await saveState(state, syncConfig);
+  await mapWithConcurrency(removals, ([path, ref]) => withSessionFileLock(cloudSessionId(path), async () => {
+    // A save in another tab during upload must survive for the next sync.
+    if (await localSnapshotStillCurrent(path, ref, { verifyHash: true })
+      && await deletePathNonRecursive(path, { internal: true, preserveSessionView: true })) {
+      if (ref.structured) await deleteStructuredBase(path, syncConfig);
+      stats.archived = (stats.archived || 0) + 1;
+    }
+    setSyncProgress({ phase: 'archive', done: ++completed, total });
+  }), hashConcurrency(), budget);
+  if (stats.archived) notifyCloudFilesChanged();
+}
+
+// Keep the old credentials and destination usable until all files the new
+// policy requires locally have actually been restored. Never replace a draft.
+export async function prepareSessionArchiveChange(next, current = getSyncConfig()) {
+  if (!current.enabled) return;
+  const same = next.enabled && syncBackendIdentity(next) === syncBackendIdentity(current);
+  const oldPolicy = normalizeSessionArchive(current.sessionArchive);
+  const newPolicy = normalizeSessionArchive(next.sessionArchive);
+  if (same && newPolicy.enabled && oldPolicy.enabled && newPolicy.days <= oldPolicy.days) return;
+  await runExclusive(() => withBrowserSyncLock(current, () => withStateLock(async () => {
+    const state = await loadState(current);
+    if (!Object.values(state.files).some((entry) => entry.cloud && !entry.deleted)) return;
+    const eligible = sessionArchivePolicy(same ? next : {}, await readSessionIndexForArchive());
+    const restore = Object.entries(state.files).filter(([path, entry]) =>
+      entry.cloud && !entry.deleted && !eligible(path));
+    if (!restore.length) return;
+    const backend = syncBackendFactory(assertSyncConfigured(current));
+    let done = 0;
+    setSyncProgress({ phase: 'restore', done, total: restore.length });
+    for (const [path, entry] of restore) {
+      const file = await cloudFile(backend, current, path, entry.cloud);
+      await withSessionFileLock(cloudSessionId(path), async () => {
+        const local = await currentLocalEntry(path);
+        if (!local?.size) {
+          try {
+            await writePathBlob(path, file, { internal: true });
+            if (await hashBlob(await readPathBlob(path)) !== entry.cloud.hash) {
+              throw new Error(`Failed to restore archived session: ${path}`);
+            }
+          } catch (error) {
+            const partial = await currentLocalEntry(path);
+            if (partial?.size === 0) await deletePathNonRecursive(path, { internal: true });
+            throw error;
+          }
+        }
+      });
+      if ((same || !next.enabled) && entry.cloud.structured) {
+        await writeStructuredBase(path, JSON.parse(await file.text()), current);
+      }
+      delete entry.cloud;
+      setSyncProgress({ phase: 'restore', done: ++done, total: restore.length });
+    }
+    await saveState(state, current);
+    notifyCloudFilesChanged();
+  })));
+}
+
 async function pullInternal(syncConfig, runtime = {}) {
   const backend = runtime.backend || syncBackendFactory(syncConfig);
   setSyncProgress({ phase: 'connect', done: 0, total: null });
@@ -3719,6 +3945,7 @@ async function pullInternal(syncConfig, runtime = {}) {
   const rawConflictPaths = runtime.rawConflictPaths || new Set();
   runtime.rawConflictPaths = rawConflictPaths;
   const cacheablePayloadKeys = duplicateRemotePayloadKeys(manifest, syncConfig);
+  const eligible = await pullArchivePolicy(syncConfig, backend, manifest, local, payloadReadCache, cacheablePayloadKeys);
   const restorePaths = new Set(
     Object.entries(manifest.files || {})
       .filter(([, entry]) => entry?.restored)
@@ -3790,6 +4017,16 @@ async function pullInternal(syncConfig, runtime = {}) {
       .map(([path]) => path),
     syncConfig
   );
+
+  // Directory tombstones cover cloud-only descendants absent from the scan.
+  for (const [path, previous] of Object.entries(state.files)) {
+    if (!previous.cloud || previous.deleted || local.has(path)) continue;
+    const deletion = findDeletedAncestor(manifest.files, path);
+    if (deletion) {
+      state.files[path] = buildRemoteTombstoneState(previous, deletion.entry);
+      stats.deleted += 1;
+    }
+  }
 
   // A directory tombstone may be the only remote entry for its descendants.
   // Apply it against the local file index before iterating manifest entries.
@@ -3935,6 +4172,16 @@ async function pullInternal(syncConfig, runtime = {}) {
       continue;
     }
 
+    if (!localEntry && eligible(path)) {
+      const ref = cloudReference(path, entry, syncConfig);
+      if (ref) {
+        if (!previous?.cloud || remoteEntryChanged(entry, previous)) {
+          stats.cloudUpdated = (stats.cloudUpdated || 0) + 1;
+          state.files[path] = cloudState(entry, ref);
+        } else stats.skipped += 1;
+        continue;
+      }
+    }
     localEntry = await resolveLocalEntry(local, path, state.files);
     const localDirty = localChangedSinceState(localEntry, previous);
     const remoteNewer = !localEntry || remoteEntryChanged(entry, previous);
@@ -3957,7 +4204,9 @@ async function pullInternal(syncConfig, runtime = {}) {
         deleted: false,
         remoteDeleted: false,
       };
-      if (entry.structured && !structuredBasePresence.has(path)) {
+      const cloudBase = eligible(path) && cloudReference(path, entry, syncConfig);
+      if (cloudBase) state.files[path].cloud = cloudBase;
+      else if (entry.structured && !structuredBasePresence.has(path)) {
         const localData = parseStructuredContent(path, await localEntry.blob.text());
         await writeStructuredBase(
           path,
@@ -4012,6 +4261,8 @@ async function pullInternal(syncConfig, runtime = {}) {
         deletedAgentIds,
         {
           mergeLocal: Boolean(entry.structured && localDirty),
+          cloud: previous?.cloud,
+          cloudBase: eligible(path) && cloudReference(path, entry, syncConfig),
           payloadReadCache,
           cacheablePayloadKeys,
         }
@@ -4036,6 +4287,16 @@ async function pullInternal(syncConfig, runtime = {}) {
     transferTasks.push(transfer);
   }
 
+  // Publish references for brand-new bodies before applying their index.
+  // Keep existing baselines intact if a later transfer fails.
+  if (stats.cloudUpdated) {
+    const published = await loadState(syncConfig);
+    published.clientId = state.clientId;
+    for (const [path, entry] of Object.entries(state.files)) {
+      if (entry.cloud && !entry.deleted && !published.files[path]) published.files[path] = entry;
+    }
+    await saveState(published, syncConfig);
+  }
   const totalPullBytes = transferTasks.reduce((sum, transfer) => sum + (Number(transfer.size) || 0), 0);
   let pulledCount = 0;
   let pulledBytes = 0;
@@ -4082,6 +4343,8 @@ async function pullInternal(syncConfig, runtime = {}) {
       deleted: false,
       remoteDeleted: false,
     };
+    const cloudBase = eligible(path) && cloudReference(path, entry, syncConfig);
+    if (cloudBase) state.files[path].cloud = cloudBase;
     local.set(path, localEntry);
     if (result.merged) stats.merged += 1;
     else stats.downloaded += 1;
@@ -4091,7 +4354,10 @@ async function pullInternal(syncConfig, runtime = {}) {
   runtime.remote = remote;
   runtime.state = state;
   runtime.local = local;
-  if (!runtime.deferStateSave) await saveState(state, syncConfig);
+  if (!runtime.deferStateSave) {
+    await saveState(state, syncConfig);
+    await archiveCommittedSessions(syncConfig, runtime, stats);
+  }
   return stats;
 }
 
@@ -4194,6 +4460,9 @@ async function pushInternal(syncConfig, runtime = {}) {
   const stats = { uploaded: 0, merged: 0, deleted: 0, skipped: 0, conflicts: 0 };
   const obsoleteSensitiveKeys = new Set();
   const pendingStructuredBases = new Map();
+  const eligible = syncConfig.enabled && syncConfig.sessionArchive?.enabled
+    ? sessionArchivePolicy(syncConfig, await readSessionIndexForArchive())
+    : () => false;
   let manifestDirty = Boolean(remote.needsConsolidation);
   const restoredVersions = new Map();
 
@@ -4218,7 +4487,7 @@ async function pushInternal(syncConfig, runtime = {}) {
 
   // Convert missing, previously synchronized files into local tombstones.
   for (const [path, previous] of Object.entries(state.files || {})) {
-    if (previous.deleted || previous.restored || local.has(path)) continue;
+    if (previous.deleted || previous.restored || previous.cloud || local.has(path)) continue;
     state.files[path] = { ...previous, ...makeDeleteEntry(previous, state.clientId) };
   }
 
@@ -4475,7 +4744,7 @@ async function pushInternal(syncConfig, runtime = {}) {
             deletedAgentIds,
             deletedLlmRecords
           );
-          const baseData = await readStructuredBase(path, syncConfig);
+          const baseData = await readStructuredBase(path, syncConfig, previous?.cloud);
           const migratedRemote = migrateProjectedConfig(path, remoteEntry, remoteData, localData);
           syncData = await mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
             localUpdatedAt: entry.lastModified,
@@ -4572,8 +4841,6 @@ async function pushInternal(syncConfig, runtime = {}) {
       } else {
         stats.skipped += 1;
       }
-      pendingStructuredBases.set(path, syncData);
-
       if (needsSecretScrub && remoteEntry) {
         const oldObjectKey = remoteEntry?.objectKey || objectKey(syncConfig, objectPath(path));
         const oldYjsKey = remoteEntry?.yjsKey || objectKey(syncConfig, yjsPath(path));
@@ -4663,6 +4930,12 @@ async function pushInternal(syncConfig, runtime = {}) {
       deleted: false,
       remoteDeleted: false,
     };
+    // Do not buffer image-heavy sessions until commit or write a duplicate
+    // .sync/bases copy just to immediately remove it. This reference is only
+    // persisted after the manifest commit. A failed PUT leaves OPFS intact.
+    const cloudBase = eligible(path) && cloudReference(path, nextManifestEntry, syncConfig);
+    if (cloudBase) state.files[path].cloud = cloudBase;
+    else if (structured) pendingStructuredBases.set(path, syncData);
   };
   await mapWithConcurrency(localEntries, async (entry, index) => {
     try {
@@ -4967,6 +5240,7 @@ export async function pushSync(syncConfig = getSyncConfig()) {
         };
         const result = await pushInternal(syncConfig, runtime);
         await saveState(runtime.state, syncConfig);
+        await archiveCommittedSessions(syncConfig, runtime, result);
         return result;
       });
     }))
@@ -4996,6 +5270,7 @@ export async function syncNow(syncConfig = getSyncConfig()) {
         await saveState(runtime.state, syncConfig);
         const pushed = await pushInternal(syncConfig, runtime);
         await saveState(runtime.state, syncConfig);
+        await archiveCommittedSessions(syncConfig, runtime, pushed);
         return { pulled, pushed };
       });
     }))
@@ -5004,7 +5279,7 @@ export async function syncNow(syncConfig = getSyncConfig()) {
 
 function scheduleAutoSync(onStorageRestored, event) {
   const stateWrite = event?.type === 'delete'
-    ? rememberDeletedPaths(event.paths)
+    ? rememberDeletedPaths(event.paths).catch((err) => console.warn('Failed to record local delete for sync:', err))
     : ['write', 'mkdir', 'compress'].includes(event?.type)
       ? rememberRestoredPaths(event.paths, { compression: event.type === 'compress' })
       : Promise.resolve();

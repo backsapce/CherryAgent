@@ -13,6 +13,7 @@ import {
   readSessionRecoveryJournal,
   writeSessionRecoveryJournal,
   clearSessionRecoveryJournal,
+  cloudRecoveryBodies,
 } from './vfs/opfs';
 import {
   requestPersistentStorage,
@@ -105,7 +106,7 @@ function sessionTimeFields(date = new Date()) {
 }
 
 async function loadStoredSessionBodies(ids, bodies = new Map()) {
-  for (const id of ids) bodies.set(id, await loadSessionMessages(id, { immutable: true }));
+  for (const id of ids) bodies.set(id, await loadSessionMessages(id, { immutable: true, refreshCloud: false }));
   return bodies;
 }
 
@@ -344,6 +345,7 @@ function App() {
   const [remoteReconnects, setRemoteReconnects] = useState({});
   const [pendingSessionIds, setPendingSessionIds] = useState(() => new Set());
   const [stoppingSessionIds, setStoppingSessionIds] = useState(() => new Set());
+  const [failedSessionId, setFailedSessionId] = useState(null);
   const [loadingSessionIds, setLoadingSessionIds] = useState(() => new Set());
   const [remoteResumeVersion, setRemoteResumeVersion] = useState(0);
   const [remoteDiscoveryVersion, setRemoteDiscoveryVersion] = useState(0);
@@ -661,7 +663,9 @@ function App() {
               }
               const journalBodyIds = new Set(recoveryJournal?.sessions
                 .filter(({ messages }) => messages).map(({ id }) => id));
-              const savedBodies = await loadStoredSessionBodies(saved.map(({ id }) => id).filter((id) => journalBodyIds.has(id)));
+              const savedBodies = await cloudRecoveryBodies(recoveryJournal);
+              const unread = saved.map(({ id }) => id).filter((id) => journalBodyIds.has(id) && !savedBodies.has(id));
+              await loadStoredSessionBodies(unread, savedBodies);
               const sortedSaved = withStoredSessionBodies(saved, savedBodies);
               const sorted = recoveryJournal
                 ? immutableSessionData(reconcileSessionRecoveryJournal(sortedSaved, recoveryJournal).sessions)
@@ -844,6 +848,7 @@ function App() {
   );
   const activeSessionBusy = activeSessionStreaming || activeSessionStopping;
   const activeSessionLoading = Boolean(activeSessionId && loadingSessionIds.has(activeSessionId));
+  const sessionLoadFailed = Boolean(activeSessionId && !activeSession?.messages && failedSessionId === activeSessionId);
   const activeSessionReconnect = activeSessionId && !activeSessionStopping ? remoteReconnects[activeSessionId] : null;
   const activeSessionAgentLoading = Boolean(
     !agentListReady && (!activeSessionId || activeSession?.agentId)
@@ -1165,6 +1170,7 @@ function App() {
 
   const handleSelectSession = useCallback(async (sessionId, openedOutcome) => {
     const requestId = ++sessionLoadRequestRef.current;
+    setFailedSessionId(null);
     const sessionIncarnation = sessionIncarnationsRef.current.get(sessionId) || 0;
     setActiveSessionId(sessionId);
     // Restore the agent for this session and update tracking
@@ -1245,6 +1251,7 @@ function App() {
       });
     } catch (error) {
       console.error(`Failed to load session ${sessionId}:`, error);
+      if (requestId === sessionLoadRequestRef.current) setFailedSessionId(sessionId);
     } finally {
       if (sessionLoadingRequestsRef.current.get(sessionId) === requestId) {
         sessionLoadingRequestsRef.current.delete(sessionId);
@@ -3282,7 +3289,10 @@ function App() {
         }}
         streaming={activeSessionStreaming}
         stopping={activeSessionStopping}
-        inputDisabled={activeSessionLoading || activeSessionAgentLoading}
+        sessionLoading={activeSessionLoading}
+        retrySessionLoad={sessionLoadFailed
+          ? () => handleSelectSession(activeSessionId) : null}
+        inputDisabled={activeSessionLoading || activeSessionAgentLoading || sessionLoadFailed}
         onStopStreaming={handleStopStreaming}
         llmConfig={llm.getActiveConfig(activeLlmProfileId)}
         llmProfiles={llm.getProfiles()}

@@ -354,6 +354,22 @@ cherry-agent/
   workspace/
 ```
 
+**Settings → Sync → Advanced settings → Archive sessions in the cloud** is optional.
+It uses your configured sync destination. After a successful sync, the browser
+keeps the most recent 15 days of sessions by creation time by default. Set the
+retention period to 0 for cloud-only storage. Session titles and sync metadata
+stay local. Unsynced changes stay on the device until committed. A cloud icon
+in `sessions/` identifies files that require a connection. Opening a cloud
+conversation checks the remote manifest and reads its messages and embedded
+images into memory. ZIP export and usage statistics also need network access
+for archived conversations. Verification of existing objects on first archive
+may transfer a substantial amount of data.
+
+Before disabling the archive, disabling sync, or changing destinations, the
+app restores the required files using the current destination. Keep enough
+local space for this step. Update all clients before enabling cloud archival.
+Do not expire live sync objects through bucket lifecycle rules.
+
 **Settings → Data → Compress older sessions** enables lossless gzip compression
 for conversations created more than the selected number of days ago (default
 15). It is off by default. The app checks on startup, after sync or import,

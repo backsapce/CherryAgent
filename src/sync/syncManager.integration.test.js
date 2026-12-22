@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import yaml from 'js-yaml';
+import config from '../config/config.js';
+import { immutableSessionData } from '../sessionRefresh.js';
+import { normalizeSessionArchive, sessionArchivePolicy } from './sessionCloud.js';
 import {
+  cloudRecoveryBodies,
   compressHistoricalSessions,
   deletePath,
   deleteSession,
+  getFileBlob,
+  loadFiles,
+  loadSessionMetadata,
+  readFileContent,
+  readSessionRecoveryJournal,
+  writeSessionRecoveryJournal,
   exportToZip,
   importFromZip,
   loadSessionMessages,
@@ -19,6 +29,7 @@ import { compressSessionBody } from '../vfs/sessionCompression.js';
 import { formatHotFileBody, planSessionArchive } from '../vfs/sessionArchive.js';
 import {
   __syncInternals,
+  prepareSessionArchiveChange,
   pullSync,
   pushSync,
   subscribeSyncStatus,
@@ -3199,4 +3210,251 @@ test('concurrent OSS heads merge compressed and plain sessions against their dec
   } finally {
     restore();
   }
+});
+
+const CLOUD_CONFIG = { ...SYNC_CONFIG, enabled: true, sessionArchive: { enabled: true, days: 0 } };
+
+test('cloud policy defaults to 15 days by creation and reserves zero for every session', () => {
+  assert.deepEqual(normalizeSessionArchive(null), { enabled: false, days: 15 });
+  const now = Date.now();
+  const cutoff = now - 15 * 86400000;
+  const index = [{ id: 'before', createdAtMs: cutoff - 1, updatedAtMs: now },
+    { id: 'boundary', createdAtMs: cutoff }, { id: 'unknown' }];
+  const policy = sessionArchivePolicy({ enabled: true, sessionArchive: { enabled: true } }, index, now);
+  assert.equal(policy('sessions/before.json'), true);
+  assert.equal(policy('sessions/before/c0000.json.gz'), true);
+  assert.equal(policy('sessions/boundary.json'), false);
+  assert.equal(policy('sessions/unknown.json'), false);
+  assert.equal(policy('session.json'), false);
+  assert.equal(sessionArchivePolicy(CLOUD_CONFIG, index)('sessions/unknown.json'), true);
+  assert.equal(sessionArchivePolicy({ ...CLOUD_CONFIG, enabled: false }, index)('sessions/before.json'), false);
+});
+
+test('cloud archive evicts only committed older bodies and bases, reads lazily and restores on disable', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const settings = { ...CLOUD_CONFIG, sessionArchive: { enabled: true } };
+  const old = { id: 'old', createdAtMs: 1, updatedAtMs: Date.now(), messages: [{ id: '1', content: 'hello' }] };
+  const recent = { ...old, id: 'recent', createdAtMs: Date.now() };
+  const path = 'sessions/old.json';
+  try {
+    useMemoryOpfs();
+    await config.init();
+    await config.set('sync', settings);
+    await saveSessions([old, recent]);
+    await syncNow(SYNC_CONFIG);
+    const basePath = await __syncInternals.structuredBasePath(path, settings);
+    assert.equal(await pathMissing(basePath), false);
+    await syncNow(settings);
+    assert.equal(await pathMissing(path), true);
+    assert.equal(await pathMissing(basePath), true);
+    assert.equal(await pathMissing('sessions/recent.json'), false);
+    const manifestKey = objectKey(settings, CURRENT_MANIFEST_FILE);
+    const entry = store.json(manifestKey).files[path];
+    store.resetRequests();
+    await syncNow(settings);
+    await pushSync(settings);
+    assert.equal(store.count('getBytes', entry.yjsKey), 0);
+    assert.deepEqual(store.json(manifestKey).files[path], entry);
+    assert.equal((await loadFiles('sessions')).find((item) => item.name === 'old.json').cloudOnly, true);
+    assert.deepEqual(await loadSessionMessages('old'), old.messages);
+    assert.equal(store.count('getBytes', entry.yjsKey), 1);
+    assert.equal(await pathMissing(path), true);
+    assert.deepEqual(JSON.parse(await readFileContent('old.json', 'sessions')), old.messages);
+    const bytes = store.objects.get(entry.yjsKey);
+    store.objects.delete(entry.yjsKey);
+    await assert.rejects(loadSessionMessages('old'), /missing/i);
+    await assert.rejects(prepareSessionArchiveChange({ enabled: false }), /missing/i);
+    assert.equal(await pathMissing(path), true);
+    store.objects.set(entry.yjsKey, bytes);
+    await prepareSessionArchiveChange({ enabled: false });
+    assert.equal(await pathMissing(path), false);
+    assert.equal(await pathMissing(basePath), false);
+    store.objects.clear();
+    assert.deepEqual(await loadSessionMessages('old'), old.messages);
+  } finally { restore(); }
+});
+
+test('cloud-only S3 and OSS sync keep chunks virtual on a new device and support edits, backup and deletion', async (t) => {
+  for (const settings of [CLOUD_CONFIG, { ...CLOUD_CONFIG, providerPreset: 'aliyun-oss', region: 'cn-beijing' }]) {
+    await t.test(settings.providerPreset, async () => {
+      const store = new MemoryBackend();
+      const restore = installBackend(store);
+      const messages = Array.from({ length: 208 }, (_, i) => ({ id: String(i), content: `message ${i}` }));
+      const session = { id: 'large', createdAtMs: Date.now(), messages };
+      const path = 'sessions/large.json';
+      const chunk = 'sessions/large/c0000.json.gz';
+      try {
+        const first = useMemoryOpfs();
+        await config.init();
+        await config.set('sync', settings);
+        await saveSessions([session]);
+        await syncNow(settings);
+        const { files } = JSON.parse(await readPathText('.sync/state.json'));
+        for (const name of [path, chunk]) {
+          assert.ok(files[name].cloud);
+          assert.ok(await pathMissing(name));
+        }
+        const second = useMemoryOpfs();
+        store.resetRequests();
+        await pullSync(settings);
+        await config.init();
+        assert.equal((await loadSessionMetadata())[0].id, session.id);
+        assert.equal(store.count('getBytes', files[path].cloud.yjsKey), 0);
+        assert.equal(store.count('getBytes', files[chunk].cloud.objectKey), 0);
+        const tree = await loadFiles();
+        assert.equal(tree.children.find(({ name }) => name === 'sessions').cloudOnly, true);
+        assert.ok((await loadFiles('sessions/large')).find(({ name }) => name === 'c0000.json.gz').cloudOnly);
+        const blob = await getFileBlob('c0000.json.gz', 'sessions/large');
+        assert.equal(blob.size, files[chunk].cloud.size);
+        const view = await loadSessionMessages(session.id, { immutable: true });
+        assert.deepEqual(view, messages);
+        await saveSessions(immutableSessionData([{ ...session, messages: view }]));
+        assert.ok(await pathMissing(path));
+        const next = [...view, { id: 'extra', content: 'continued' }];
+        await saveSessions([{ ...session, messages: next }]);
+        assert.equal(await pathMissing(path), false);
+        await syncNow(settings);
+        assert.ok(await pathMissing(path));
+        assert.ok(await pathMissing(chunk));
+        useMemoryOpfs(first);
+        await syncNow(settings);
+        assert.deepEqual(await loadSessionMessages(session.id), next);
+        const backup = await exportToZip();
+        useMemoryOpfs();
+        await importFromZip(backup);
+        assert.deepEqual(await loadSessionMessages(session.id), next);
+        useMemoryOpfs(second);
+        await deleteSession([session], session.id);
+        await syncNow(settings);
+        useMemoryOpfs(first);
+        await syncNow(settings);
+        assert.deepEqual(await loadSessionMetadata(), []);
+        assert.ok(!(await loadFiles('sessions')).some((item) => item.name === 'large.json'));
+      } finally { restore(); }
+    });
+  }
+});
+
+test('archive refuses to evict on failed commit or missing remote payload and preserves edits made during upload', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const path = 'sessions/pending.json';
+  const record = { id: 'pending', messages: [{ id: 'a', content: 'unsent' }] };
+  try {
+    useMemoryOpfs();
+    await config.init();
+    await config.set('sync', CLOUD_CONFIG);
+    await saveSessions([record]);
+    store.beforeManifestPut = () => { throw new Error('upload failed'); };
+    await assert.rejects(syncNow(CLOUD_CONFIG), /upload failed/);
+    assert.deepEqual(JSON.parse(await readPathText(path)), record.messages);
+    const next = [...record.messages, { id: 'b', content: 'edited during upload' }];
+    store.beforeManifestPut = async () => writePathText(path, JSON.stringify(next), { internal: true });
+    await syncNow(CLOUD_CONFIG);
+    assert.deepEqual(JSON.parse(await readPathText(path)), next);
+    await syncNow(SYNC_CONFIG);
+    const entry = store.json(objectKey(CLOUD_CONFIG, CURRENT_MANIFEST_FILE)).files[path];
+    store.objects.delete(entry.yjsKey);
+    await assert.rejects(syncNow(CLOUD_CONFIG), /missing/i);
+    assert.deepEqual(JSON.parse(await readPathText(path)), next);
+  } finally { restore(); }
+});
+
+test('cloud reads see another device immediately and simultaneous edits still use the original remote base', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const id = 'shared';
+  const path = `sessions/${id}.json`;
+  const initial = [{ id: 'a', content: 'original' }];
+  const write = (messages) => saveSessions(immutableSessionData([{ id, messages }]));
+  try {
+    const first = useMemoryOpfs();
+    await config.init();
+    await config.set('sync', CLOUD_CONFIG);
+    await write(initial);
+    await syncNow(CLOUD_CONFIG);
+    const second = useMemoryOpfs();
+    await pullSync(CLOUD_CONFIG);
+    const edited = [{ id: 'a', content: 'edited' }];
+    await write(edited);
+    await syncNow(CLOUD_CONFIG);
+    useMemoryOpfs(first);
+    const view = await loadSessionMessages(id, { immutable: true });
+    assert.deepEqual(view, edited);
+    const local = { id: 'b', content: 'first device' };
+    await write([...view, local]);
+    useMemoryOpfs(second);
+    const remote = { id: 'c', content: 'second device' };
+    await write([...edited, remote]);
+    await syncNow(CLOUD_CONFIG);
+    useMemoryOpfs(first);
+    await syncNow(CLOUD_CONFIG);
+    assert.ok(await pathMissing(path));
+    assert.deepEqual((await loadSessionMessages(id)).map((item) => item.content).sort(),
+      ['edited', local.content, remote.content]);
+  } finally { restore(); }
+});
+
+test('offline checkpoint of a compressed cloud session survives restart and sync destination change', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const id = 'offline';
+  const path = `sessions/${id}.json`;
+  const record = { id, createdAtMs: 1, messages: [{ id: 'first', content: 'old' }] };
+  try {
+    useMemoryOpfs();
+    await config.init();
+    await config.set('sync', CLOUD_CONFIG);
+    await saveSessions([record]);
+    await compressHistoricalSessions({ enabled: true });
+    await syncNow(CLOUD_CONFIG);
+    const view = await loadSessionMessages(id, { immutable: true });
+    const baseline = immutableSessionData([{ ...record, messages: view }]);
+    const edit = immutableSessionData([{ ...record, messages: [...view, { id: 'second', content: 'draft' }] }]);
+    await writeSessionRecoveryJournal({ baseline, sessions: edit });
+    const getBytes = store.getBytes;
+    store.getBytes = () => { throw new Error('offline'); };
+    const recovered = await cloudRecoveryBodies(await readSessionRecoveryJournal());
+    assert.deepEqual(recovered.get(id), view);
+    await saveSessions(edit, [{ ...record, messages: recovered.get(id) }]);
+    assert.ok(JSON.parse(await readPathText(path)).gzip);
+    const next = { ...CLOUD_CONFIG, prefix: 'new-directory' };
+    await assert.rejects(prepareSessionArchiveChange(next), /offline/);
+    assert.deepEqual(await loadSessionMessages(id), edit[0].messages);
+    store.getBytes = getBytes;
+    await prepareSessionArchiveChange(next);
+    assert.deepEqual(await loadSessionMessages(id), edit[0].messages);
+    await config.set('sync', next);
+    await syncNow(next);
+    assert.ok(await pathMissing(path));
+    assert.deepEqual(await loadSessionMessages(id), edit[0].messages);
+  } finally { restore(); }
+});
+
+test('a wider retention window restores only the newly local range, including interrupted empty files', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  try {
+    useMemoryOpfs();
+    await config.init();
+    await config.set('sync', CLOUD_CONFIG);
+    const records = [2, 20].map((days) => ({
+      id: `age-${days}`, createdAtMs: Date.now() - days * 86400000,
+      messages: [{ id: String(days), content: 'saved' }],
+    }));
+    await saveSessions(records);
+    await syncNow(CLOUD_CONFIG);
+    await writePathText('sessions/age-2.json', '', { internal: true });
+    const wider = { ...CLOUD_CONFIG, sessionArchive: { enabled: true, days: 15 } };
+    await prepareSessionArchiveChange(wider);
+    assert.deepEqual(JSON.parse(await readPathText('sessions/age-2.json')), records[0].messages);
+    assert.ok(await pathMissing('sessions/age-20.json'));
+    const files = await loadFiles('sessions');
+    assert.deepEqual(files.filter((item) => item.cloudOnly).map((item) => item.name), ['age-20.json']);
+    await config.set('sync', wider);
+    await syncNow(wider);
+    assert.ok(await pathMissing('sessions/age-20.json'));
+    assert.equal(await pathMissing('sessions/age-2.json'), false);
+  } finally { restore(); }
 });

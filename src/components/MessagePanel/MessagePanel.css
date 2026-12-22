@@ -2204,3 +2204,13 @@
 .sandbox-select-inline .cherry-select-trigger:hover .cherry-select-value {
   text-decoration-style: solid;
 }
+
+.session-load-retry {
+  margin-top: 12px;
+  padding: 7px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+}
