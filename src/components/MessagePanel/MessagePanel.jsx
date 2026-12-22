@@ -1380,6 +1380,7 @@ const MessagePanel = forwardRef(({
   onStorageRestored,
   onBeforeStorageSync,
   storageVersion,
+  compressionStatus,
 }, ref) => {
   const { t } = useI18n();
   const [composerDrafts, setComposerDrafts] = useState({});
@@ -2331,6 +2332,7 @@ const MessagePanel = forwardRef(({
             onStorageRestored={onStorageRestored}
             onBeforeStorageSync={onBeforeStorageSync}
             storageVersion={storageVersion}
+            compressionStatus={compressionStatus}
           />
         </Suspense>
       )}

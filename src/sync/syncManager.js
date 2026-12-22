@@ -16,6 +16,7 @@ import {
   writePathBytes,
   writePathText,
 } from '../vfs/opfs.js';
+import { compressSessionBody, expandSessionBody, isCompressedSessionBody } from '../vfs/sessionCompression.js';
 import { fingerprintString, mergeArchivedView, parseHotFileBody } from '../vfs/sessionArchive.js';
 import {
   createS3Backend,
@@ -1268,14 +1269,16 @@ function rememberDeletedPaths(paths, syncConfig = getSyncConfig()) {
     .catch((err) => console.warn('Failed to record local delete for sync:', err));
 }
 
-function rememberRestoredPaths(paths) {
+function rememberRestoredPaths(paths, { compression = false } = {}) {
   const syncConfig = getSyncConfig();
   return withBrowserSyncLock(syncConfig, () => withStateLock(async () => {
       const state = await loadState(syncConfig);
       let changed = false;
       for (const path of paths || []) {
-        changed = clearDeletedPathCandidates(state.files, path) || changed;
-        for (const [existingPath, entry] of Object.entries(state.files || {})) {
+        if (!compression) changed = clearDeletedPathCandidates(state.files, path) || changed;
+        // A compression batch can contain thousands of exact file paths.
+        const candidates = compression ? [[path, state.files[path]]] : Object.entries(state.files || {});
+        for (const [existingPath, entry] of candidates) {
           if (!isPathOrChild(existingPath, path) || !entry || entry.deleted) continue;
           // OPFS timestamps can have coarse resolution. A mutation notification
           // is stronger evidence than a size/mtime cache hit, so force one hash
@@ -3165,7 +3168,18 @@ function mixedSessionBodyExpander(path, heads, bases) {
   };
 }
 
-function mergeLocalStructuredData(path, base, local, remote, options) {
+// Compression changes the representation only. Always merge the underlying
+// arrays/envelopes, including the common base, never the two gzip strings.
+async function mergeLocalStructuredData(path, base, local, remote, options) {
+  if (isSessionMessagesPath(path) && [base, local, remote].some(isCompressedSessionBody)) {
+    const merged = mergeExpandedData(path, await expandSessionBody(base),
+      await expandSessionBody(local), await expandSessionBody(remote), options);
+    return compressSessionBody(merged);
+  }
+  return mergeExpandedData(path, base, local, remote, options);
+}
+
+function mergeExpandedData(path, base, local, remote, options) {
   const expand = mixedSessionBodyExpander(path, [local, remote], [base]);
   if (expand) {
     // A trim can remove the archive altogether. If the archive side did not
@@ -3249,6 +3263,8 @@ async function readRemoteStructuredData(
   }, 1);
 
   if (snapshots.length === 1) {
+    // Reject damaged gzip before it can replace a readable local session.
+    if (isSessionMessagesPath(path)) await expandSessionBody(snapshots[0].data, MAX_REMOTE_PAYLOAD_BYTES);
     return { data: snapshots[0].data, candidateCount: 1 };
   }
 
@@ -3316,6 +3332,21 @@ async function readRemoteStructuredData(
     bases.set(signature, baseData);
   }
 
+  // Integrity checks above cover the original wire representation. Expand
+  // concurrent shard heads and their respective bases only after validation.
+  const compressed = isSessionMessagesPath(path) && (
+    snapshots.some(({ data }) => isCompressedSessionBody(data))
+    || [...bases.values()].some(isCompressedSessionBody)
+  );
+  if (compressed) {
+    for (const snapshot of snapshots) {
+      if (!isCompressedSessionBody(snapshot.data)) continue;
+      snapshot.data = await expandSessionBody(snapshot.data, MAX_REMOTE_PAYLOAD_BYTES);
+      snapshot.update = createStructuredUpdate(snapshot.data);
+    }
+    for (const [key, base] of bases) bases.set(key, await expandSessionBody(base, MAX_REMOTE_PAYLOAD_BYTES));
+  }
+
   // Begin with every full head so unchanged values inherited by one branch are
   // not mistaken for deletions on another branch. Then replay each head's
   // delta against its own immediate base. This preserves cross-branch fields
@@ -3339,7 +3370,7 @@ async function readRemoteStructuredData(
       ? mergeSessionMessages(expand(bases.get(signature)), data, expand(candidateData))
       : mergeStructuredThreeWay(bases.get(signature), data, candidateData);
   }
-  return { data, candidateCount: snapshots.length };
+  return { data: compressed ? await compressSessionBody(data) : data, candidateCount: snapshots.length };
 }
 
 function localStateFields(entry) {
@@ -3442,13 +3473,17 @@ async function applyRemoteFile(
         deletedLlmRecords
       );
       const baseData = await readStructuredBase(path, syncConfig);
-      finalSyncData = mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
+      finalSyncData = await mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
         localUpdatedAt: localEntry.lastModified,
         remoteUpdatedAt: Date.parse(entry.updatedAt || 0),
       });
       merged = true;
     }
 
+    if (isSessionMessagesPath(path) && isCompressedSessionBody(localRawData)
+      && !isCompressedSessionBody(finalSyncData)) {
+      finalSyncData = await compressSessionBody(finalSyncData);
+    }
     const content = formatStructuredContent(path, finalSyncData);
     const baselineContent = formatStructuredContent(path, remoteData);
     if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
@@ -4442,7 +4477,7 @@ async function pushInternal(syncConfig, runtime = {}) {
           );
           const baseData = await readStructuredBase(path, syncConfig);
           const migratedRemote = migrateProjectedConfig(path, remoteEntry, remoteData, localData);
-          syncData = mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
+          syncData = await mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
             localUpdatedAt: entry.lastModified,
             remoteUpdatedAt: Date.parse(remoteEntry.updatedAt || 0),
           });
@@ -4860,6 +4895,15 @@ async function withBrowserSyncLock(syncConfig, operation) {
   );
 }
 
+// Changing many session bodies during a sync scan can invalidate the File
+// snapshots in its upload queue. Share the same lock with other tabs, keeping
+// this maintenance work out of the network progress indicator.
+export function withSessionCompressionLock(operation) {
+  const syncConfig = getSyncConfig();
+  if (!syncConfig.enabled) return operation();
+  return withBrowserSyncLock(syncConfig, () => withStateLock(operation));
+}
+
 export async function testSyncConnection(syncConfig = getSyncConfig()) {
   syncConfig = assertSyncConfigured(syncConfig);
   if (
@@ -4961,8 +5005,8 @@ export async function syncNow(syncConfig = getSyncConfig()) {
 function scheduleAutoSync(onStorageRestored, event) {
   const stateWrite = event?.type === 'delete'
     ? rememberDeletedPaths(event.paths)
-    : (event?.type === 'write' || event?.type === 'mkdir')
-      ? rememberRestoredPaths(event.paths)
+    : ['write', 'mkdir', 'compress'].includes(event?.type)
+      ? rememberRestoredPaths(event.paths, { compression: event.type === 'compress' })
       : Promise.resolve();
   clearTimeout(debounceId);
   debounceId = setTimeout(async () => {

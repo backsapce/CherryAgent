@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import yaml from 'js-yaml';
 import {
+  compressHistoricalSessions,
   deletePath,
+  deleteSession,
   exportToZip,
   importFromZip,
   loadSessionMessages,
@@ -13,6 +15,7 @@ import {
   writePathBytes,
   writePathText,
 } from '../vfs/opfs.js';
+import { compressSessionBody } from '../vfs/sessionCompression.js';
 import { formatHotFileBody, planSessionArchive } from '../vfs/sessionArchive.js';
 import {
   __syncInternals,
@@ -3092,5 +3095,108 @@ test('a tombstone-only legacy OSS manifest is consolidated into a causal shard',
     assert.deepEqual(backend.json(manifestKey), legacyBefore);
   } finally {
     restoreBackend();
+  }
+});
+
+test('a compressed session replaces the plain head, merges offline edits, and propagates deletion', async (t) => {
+  for (const [name, finish] of [['sync', syncNow], ['push', pushSync]]) {
+    await t.test(name, async () => {
+      const store = new MemoryBackend();
+      const restore = installBackend(store);
+      const path = 'sessions/history.json';
+      const key = objectKey(SYNC_CONFIG, CURRENT_MANIFEST_FILE);
+      const session = { id: 'history', createdAtMs: 1, messages: [{ id: 'one', content: 'old' }] };
+      try {
+        const a = useMemoryOpfs();
+        await saveSessions([session]);
+        await syncNow(SYNC_CONFIG);
+        const b = useMemoryOpfs();
+        await pullSync(SYNC_CONFIG);
+        useMemoryOpfs(a);
+        const sessionCompression = { enabled: true, days: 15 };
+        await writePathText('config.yaml', yaml.dump({ sessionCompression }));
+        const mutations = [];
+        const stop = registerOpfsSyncHook((event) => mutations.push(event));
+        try {
+          await compressHistoricalSessions(sessionCompression);
+        } finally {
+          stop();
+        }
+        assert.deepEqual(mutations.map(({ type, paths }) => [type, paths]), [['compress', [path]]]);
+        await syncNow(SYNC_CONFIG);
+        const files = store.json(key).files;
+        assert.deepEqual(Object.keys(files).filter((name) => name.startsWith('sessions/')), [path]);
+        assert.ok(readStructuredUpdate(store.objects.get(files[path].yjsKey)).gzip);
+        useMemoryOpfs();
+        await pullSync(SYNC_CONFIG);
+        assert.deepEqual(yaml.load(await readPathText('config.yaml')).sessionCompression, sessionCompression);
+        assert.ok(JSON.parse(await readPathText(path)).gzip);
+        assert.deepEqual(await loadSessionMessages('history'), session.messages);
+        useMemoryOpfs(b);
+        session.messages.push({ id: 'two', content: 'offline' });
+        await saveSessions([session]);
+        await finish(SYNC_CONFIG);
+        assert.deepEqual(await loadSessionMessages('history'), session.messages);
+        assert.ok(JSON.parse(await readPathText(path)).gzip);
+        useMemoryOpfs(a);
+        await syncNow(SYNC_CONFIG);
+        assert.deepEqual(await loadSessionMessages('history'), session.messages);
+        const head = store.json(key).files[path];
+        assert.ok(readStructuredUpdate(store.objects.get(head.yjsKey)).gzip);
+        await syncNow(SYNC_CONFIG);
+        assert.deepEqual(store.json(key).files[path], head, 'steady state does not republish');
+        const deleted = [];
+        const unsubscribe = registerOpfsSyncHook((event) => {
+          if (event.type === 'delete') deleted.push(...event.paths);
+        });
+        try {
+          await deleteSession([session], 'history');
+        } finally {
+          unsubscribe();
+        }
+        // The manual sync harness has no automatic deletion listener.
+        assert.deepEqual(deleted, [path]);
+        await __syncInternals.rememberDeletedPaths(deleted, SYNC_CONFIG);
+        await syncNow(SYNC_CONFIG);
+        useMemoryOpfs(b);
+        await syncNow(SYNC_CONFIG);
+        assert.deepEqual(JSON.parse(await readPathText('session.json')), []);
+        await assert.rejects(readPathText(path), /not found/i);
+      } finally {
+        restore();
+      }
+    });
+  }
+});
+
+test('concurrent OSS heads merge compressed and plain sessions against their decoded base', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const prefix = `${objectKey(OSS_SYNC_CONFIG, 'manifests')}/`;
+  const path = 'sessions/old.json';
+  const head = async (data, clientId) => {
+    const content = formatStructuredContent(path, data);
+    const hash = await sha256Text(content);
+    const yjsKey = objectKey(OSS_SYNC_CONFIG, __syncInternals.yjsPath(path, hash));
+    store.objects.set(yjsKey, createStructuredUpdate(data));
+    return { structured: true, hash, hashType: 'content', yjsKey,
+      size: new TextEncoder().encode(content).byteLength, revision: 1, revisionBy: clientId };
+  };
+  try {
+    const base = [{ id: 'one', content: 'original' }];
+    const { yjsKey: baseYjsKey, hash: baseHash, size: baseSize } = await head(await compressSessionBody(base), 'base');
+    const edit = [{ id: 'one', content: 'edited' }];
+    const append = { id: 'two', content: 'added' };
+    for (const [id, data] of [['a', edit], ['b', await compressSessionBody([...base, append])]]) {
+      store.setJson(`${prefix}${id}.json`, causalManifest(id, 1, {}, {
+        [path]: { ...await head(data, id), baseYjsKey, baseHash, baseSize },
+      }));
+    }
+    useMemoryOpfs();
+    await pullSync(OSS_SYNC_CONFIG);
+    assert.ok(JSON.parse(await readPathText(path)).gzip);
+    assert.deepEqual(await loadSessionMessages('old'), [...edit, append]);
+  } finally {
+    restore();
   }
 });

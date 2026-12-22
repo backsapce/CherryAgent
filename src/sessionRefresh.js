@@ -267,11 +267,14 @@ function sessionsById(sessions) {
   return byId;
 }
 
+export function sessionCreatedAt(session) {
+  if (Number.isFinite(session?.createdAtMs)) return session.createdAtMs;
+  return timestampFromGeneratedId(session?.id) || null;
+}
+
 export function sortSessions(sessions, sortBy = 'updatedAt') {
   const timestamp = sortBy === 'createdAt'
-    ? (session) => Number.isFinite(session?.createdAtMs)
-      ? session.createdAtMs
-      : timestampFromGeneratedId(session?.id)
+    ? sessionCreatedAt
     : sessionTimestamp;
   return [...(sessions || [])].sort((a, b) => timestamp(b) - timestamp(a));
 }

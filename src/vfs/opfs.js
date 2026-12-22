@@ -11,6 +11,7 @@ import {
   isImmutableSessionData,
   reconcileSessionRecoveryJournal,
   snapshotSessions,
+  sessionCreatedAt,
 } from '../sessionRefresh.js';
 import { gzipSupported, gzipText, gunzipText } from './compression.js';
 import {
@@ -21,6 +22,12 @@ import {
   parseHotFileBody,
   planSessionArchive,
 } from './sessionArchive.js';
+import {
+  compressSessionBody,
+  expandSessionBody,
+  isCompressedSessionBody,
+  normalizeSessionCompression,
+} from './sessionCompression.js';
 import { ROOT_DIR } from './dataRoot.js';
 
 const SYNC_DIR = '.sync';
@@ -685,17 +692,10 @@ export function mergeIncomingTextContent(existingText, incomingText, localPath) 
  * alone does not carry: expand it to the full message list first so a merge
  * can never silently drop archived local history.
  */
-async function expandLocalSessionBodyText(filename, existingText, normalizedPath) {
-  if (!existingText || !isSessionBodyPath(normalizedPath)) return existingText;
-  let parsed;
-  try {
-    parsed = JSON.parse(existingText);
-  } catch {
-    return existingText;
-  }
-  if (Array.isArray(parsed) || !isPlainObject(parsed)) return existingText;
+async function expandLocalSessionBodyText(filename, stored) {
+  const parsed = await expandSessionBody(stored);
   const body = parseHotFileBody(parsed);
-  if (!body || !(body.chunks || []).length) return existingText;
+  if (!body?.chunks.length) return JSON.stringify(parsed);
   const id = String(filename).replace(/\.json$/, '');
   const { payloads } = await loadArchiveChunks(id, body.chunks);
   return JSON.stringify(mergeArchivedView(payloads, body.hotMessages));
@@ -706,12 +706,14 @@ async function expandLocalSessionBodyText(filename, existingText, normalizedPath
  * instead of overwritten so local config, sessions, and messages are preserved.
  */
 export async function writeIncomingText(dirHandle, filename, content, localPath, options = {}) {
-  const existingText = await expandLocalSessionBodyText(
-    filename,
-    await readText(dirHandle, filename),
-    (localPath || filename || '').replace(/^\/+$|\/+$/g, '')
-  );
-  const result = mergeIncomingTextContent(existingText, content, localPath || filename);
+  const path = (localPath || filename).replace(/^\/+|\/+$/g, '');
+  let existingText = await readText(dirHandle, filename);
+  const stored = existingText && isSessionBodyPath(path) ? parseJson(existingText) : null;
+  if (isPlainObject(stored)) existingText = await expandLocalSessionBodyText(filename, stored);
+  const result = mergeIncomingTextContent(existingText, content, path);
+  if (isCompressedSessionBody(stored)) {
+    result.content = JSON.stringify(await compressSessionBody(JSON.parse(result.content)));
+  }
   await writeText(dirHandle, filename, result.content, {
     ...options,
     localPath: localPath || filename,
@@ -845,6 +847,73 @@ export async function loadSessionMetadata() {
   return sessions;
 }
 
+// Compress one body at a time, including sessions never hydrated by React.
+// Reopen the original handle for the commit so a concurrent deletion cannot
+// recreate a session, and verify its contents after the expensive gzip step.
+async function compressStoredSession(dir, id, signal) {
+  const handle = await dir.getFileHandle(`${id}.json`);
+  const file = await handle.getFile();
+  if (/^\s*\{\s*"v"\s*:\s*2\s*,\s*"gzip"\s*:/.test(await file.slice(0, 64).text())) return false;
+  const text = await file.text();
+  const body = JSON.parse(text);
+  if (isCompressedSessionBody(body)) return false;
+  const content = JSON.stringify(await compressSessionBody(body), null, 2);
+  if (signal?.aborted) return false;
+  const writable = await handle.createWritable({ mode: 'exclusive' });
+  try {
+    const current = await handle.getFile();
+    if (current.size !== file.size || current.lastModified !== file.lastModified
+      || await current.text() !== text || signal?.aborted) {
+      await writable.abort();
+      return false;
+    }
+    await writable.write(content);
+    await writable.close();
+    return true;
+  } catch (error) {
+    try { await writable.abort?.(); } catch { /* preserve the original error */ }
+    throw error;
+  }
+}
+
+export async function compressHistoricalSessions(settings, { now = Date.now(), signal } = {}) {
+  const { enabled, days } = normalizeSessionCompression(settings);
+  const result = { compressed: 0, failed: 0 };
+  if (!enabled || signal?.aborted) return result;
+  if (!gzipSupported()) throw new Error('Gzip compression is unavailable');
+  const cutoff = now - days * 86400000;
+  const { sessions } = await loadSessionIndex(await getRootDir());
+  let dir;
+  try {
+    dir = await getExistingDirectory(SESSIONS_DIR);
+  } catch (error) {
+    if (isMissingFileSystemEntry(error)) return result;
+    throw error;
+  }
+  const changedPaths = [];
+  for (const session of sessions) {
+    if (signal?.aborted) break;
+    const created = sessionCreatedAt(session);
+    if (created == null || created >= cutoff) continue;
+    const id = validateRecoverySessionId(session.id);
+    if (id == null) continue;
+    try {
+      if (await compressStoredSession(dir, id, signal)) {
+        result.compressed += 1;
+        changedPaths.push(`${SESSIONS_DIR}/${id}.json`);
+      }
+    } catch (error) {
+      if (isMissingFileSystemEntry(error)) continue;
+      result.failed += 1;
+      console.warn(`Failed to compress session ${id}:`, error);
+    }
+  }
+  // One notification for the batch. A format change must never clear a
+  // deletion recorded while the scan was still processing other sessions.
+  notifyOpfsMutation(changedPaths, 'compress');
+  return result;
+}
+
 /**
  * Load the persisted session folder records. Entries with missing or unsafe
  * fields are skipped rather than fatal: sessions in a dropped folder simply
@@ -906,7 +975,7 @@ async function readSessionHotBody(sessionDir, id) {
     const legacyDir = await getDirectory(LEGACY_MESSAGES_DIR);
     parsed = await readSessionJSON(legacyDir, `${id}.json`);
   }
-  return { parsed, loadedPrimaryMessages };
+  return { parsed: await expandSessionBody(parsed), loadedPrimaryMessages };
 }
 
 /**
@@ -1035,12 +1104,10 @@ async function writeSessionBody(sessionDir, id, messages, baseline) {
   // The current envelope identifies candidates for reuse. Check the actual
   // files too: the envelope and chunks can be written independently by sync.
   const previousText = await readText(sessionDir, `${id}.json`);
-  let existingBody = null;
-  try {
-    if (previousText !== null) existingBody = parseHotFileBody(JSON.parse(previousText));
-  } catch (error) {
-    console.warn(`Failed to read the existing body of session ${id} while saving:`, error);
-  }
+  const stored = previousText ? JSON.parse(previousText) : null;
+  const compressed = isCompressedSessionBody(stored);
+  const previousBody = await expandSessionBody(stored);
+  const existingBody = parseHotFileBody(previousBody);
   const existingChunks = new Map((existingBody?.chunks || []).map((entry) => [entry.index, entry]));
   const { dir, names: diskChunkNames } = await inspectSessionArchive(id);
   let archiveDir = dir;
@@ -1106,8 +1173,9 @@ async function writeSessionBody(sessionDir, id, messages, baseline) {
     });
   }
   const text = formatHotFileBody({ chunks: chunkEntries, hotMessages: plan.hotMessages });
-  if (text !== previousText) {
-    await writeSerializedJSON(sessionDir, `${id}.json`, text, { internal: true });
+  if (text !== (compressed ? JSON.stringify(previousBody) : previousText)) {
+    const content = compressed ? JSON.stringify(await compressSessionBody(JSON.parse(text))) : text;
+    await writeSerializedJSON(sessionDir, `${id}.json`, content, { internal: true });
     written.push(hotPath);
   }
   // Never remove chunks before publishing the envelope that stops referencing them.

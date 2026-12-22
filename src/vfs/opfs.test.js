@@ -16,6 +16,7 @@ import {
   SESSION_RECOVERY_MAX_SESSIONS,
   ZipImportValidationError,
   clearSessionRecoveryJournal,
+  compressHistoricalSessions,
   deletePath,
   deletePathNonRecursive,
   deleteSession,
@@ -803,6 +804,7 @@ test('ZIP import hard limits are exported and remain compatible with valid overr
 // ─── Session archive (hot tail + gzip chunks) ─────────────────────────────────
 
 import { gzipText } from './compression.js';
+import { compressSessionBody, expandSessionBody, normalizeSessionCompression } from './sessionCompression.js';
 import { CHUNK_MAX_SERIALIZED_BYTES, HOT_KEEP_MESSAGES, chunkFileName, planSessionArchive } from './sessionArchive.js';
 
 function archiveTestMessages(count, prefix = 'arch') {
@@ -1240,4 +1242,93 @@ test('gzip compression measurably shrinks archived chunks', async () => {
     compressed.byteLength < sample.length * 0.6,
     `expected <60% ratio, got ${(compressed.byteLength / sample.length * 100).toFixed(1)}%`
   );
+});
+
+test('history compression is opt-in, uses the creation cutoff and never publishes a second body', async () => {
+  const origin = useMemoryOpfs();
+  const now = Date.UTC(2026, 9, 17);
+  const cutoff = now - 15 * 86400000;
+  const legacyId = (cutoff - 10).toString(36) + 'abcdef';
+  const messages = archiveTestMessages(40);
+  const sessions = [
+    { id: 'old', createdAtMs: cutoff - 1, updatedAtMs: now, messages },
+    { id: 'equal', createdAtMs: cutoff, messages },
+    { id: 'new', createdAtMs: now, messages },
+    { id: 'unknown', messages },
+    { id: legacyId, messages },
+  ];
+  await saveSessions(sessions);
+  const index = await readPathText('session.json');
+  const before = await readPathText('sessions/old.json');
+  const run = (settings) => compressHistoricalSessions(settings, { now });
+  assert.equal((await run()).compressed, 0);
+  assert.equal((await run({ enabled: true, days: 30 })).compressed, 0);
+  assert.deepEqual(await run({ enabled: true }), { compressed: 2, failed: 0 });
+  assert.equal((await run({ enabled: true })).compressed, 0);
+  const after = await readPathText('sessions/old.json');
+  assert.ok(JSON.parse(after).gzip);
+  assert.ok(after.length < before.length);
+  assert.equal(await readPathText('session.json'), index);
+  for (const id of ['new', 'equal', 'unknown']) assert.equal(await readPathText(`sessions/${id}.json`), before);
+  const dir = await (await origin.getDirectoryHandle('cherry-agent')).getDirectoryHandle('sessions');
+  assert.deepEqual([...dir.entries.keys()].sort(), sessions.map(({ id }) => `${id}.json`).sort());
+  assert.deepEqual(await loadSessions(), sessions);
+  assert.deepEqual(await loadSessionMessages('old', { immutable: true }), messages);
+  assert.equal((await run({ enabled: true, days: 7 })).compressed, 1);
+  assert.equal((await run({ enabled: false })).compressed, 0);
+  assert.equal(await readPathText('sessions/old.json'), after);
+});
+
+test('compressed tails reuse gzip chunks, stay compressed after edits and ZIP merge, and delete cleanly', async () => {
+  useMemoryOpfs();
+  const id = 'ancient';
+  const path = `sessions/${id}.json`;
+  const chunkPath = `sessions/${id}/c0000.json.gz`;
+  const session = { id, createdAtMs: 1, messages: archiveTestMessages(250) };
+  await saveSessions([session]);
+  const chunk = await readPathBytes(chunkPath);
+  assert.equal((await compressHistoricalSessions({ enabled: true })).compressed, 1);
+  assert.deepEqual(await readPathBytes(chunkPath), chunk);
+  assert.deepEqual(await loadSessionMessages(id), session.messages);
+  const backup = await (await exportToZip()).arrayBuffer();
+  const zip = await JSZip.loadAsync(backup);
+  assert.deepEqual(JSON.parse(await zip.file(path).async('string')), session.messages);
+  session.messages.push({ id: 'after', content: '继续对话' });
+  await saveSessions([session]);
+  assert.ok(JSON.parse(await readPathText(path)).gzip);
+  assert.deepEqual(await loadSessionMessages(id), session.messages);
+  await importFromZip(backup);
+  assert.ok(JSON.parse(await readPathText(path)).gzip);
+  assert.deepEqual(await loadSessionMessages(id), session.messages);
+  await deleteSession([session], id);
+  assert.equal(await pathFileExists(path), false);
+  assert.equal(await pathFileExists(chunkPath), false);
+});
+
+test('compression preserves concurrent edits and unreadable originals without stopping subsequent sessions', async () => {
+  const origin = useMemoryOpfs();
+  await saveSessions(['race', 'bad', 'good'].map((id) => ({ id, createdAtMs: 1, messages: archiveTestMessages(5) })));
+  await writePathText('sessions/bad.json', 'broken');
+  const dir = await (await origin.getDirectoryHandle('cherry-agent')).getDirectoryHandle('sessions');
+  const handle = await dir.getFileHandle('race.json');
+  const original = handle.createWritable.bind(handle);
+  handle.createWritable = async () => {
+    handle.blob = new Blob([JSON.stringify([{ id: 'newer' }])]);
+    return { ...await original(), abort: async () => {} };
+  };
+  assert.deepEqual(await compressHistoricalSessions({ enabled: true }), { compressed: 1, failed: 1 });
+  assert.deepEqual(await loadSessionMessages('race'), [{ id: 'newer' }]);
+  assert.equal(await readPathText('sessions/bad.json'), 'broken');
+  assert.ok(JSON.parse(await readPathText('sessions/good.json')).gzip);
+});
+
+
+test('compressed sessions respect decode limits and invalid settings default to off and 15 days', async () => {
+  assert.deepEqual(normalizeSessionCompression({ enabled: 'false', days: -1 }), { enabled: false, days: 15 });
+  const messages = archiveTestMessages(10);
+  const stored = await compressSessionBody(messages);
+  const size = new TextEncoder().encode(JSON.stringify(messages)).length;
+  assert.deepEqual(await expandSessionBody(stored, size), messages);
+  await assert.rejects(expandSessionBody(stored, size - 1), /size limit/);
+  await assert.rejects(expandSessionBody({ v: 2, gzip: 'broken' }));
 });

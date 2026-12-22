@@ -1,7 +1,7 @@
 import ReasoningSelect from './ReasoningSelect';
 import { agentDefaultProfile } from '../../agents/agentModel';
 import Select from '../Select/Select';
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { assertSecureAgentUrl, checkAgentAvailable, connectAgent } from '../../models/agent';
 import { exportToZip, getOpfsDataStats, importFromZip } from '../../vfs/opfs';
 import {
@@ -9,6 +9,7 @@ import {
   requestPersistentStorage,
   STORAGE_PERSISTENCE_STATUS,
 } from '../../vfs/storagePersistence';
+import { normalizeSessionCompression, SESSION_COMPRESSION_DAYS } from '../../vfs/sessionCompression.js';
 import config from '../../config/config';
 import {
   cancelPendingAutoSync,
@@ -88,6 +89,10 @@ function validatedSyncConfigForStorage(candidate) {
   return hasExplicitEndpoint ? validated : { ...validated, endpoint: null };
 }
 
+function readSessionCompression() {
+  return normalizeSessionCompression(config.get('sessionCompression'));
+}
+
 function formatDataSize(bytes) {
   const value = Number(bytes);
   if (!Number.isFinite(value) || value <= 0) return '0 B';
@@ -159,6 +164,7 @@ const Settings = ({
   onStorageRestored,
   onBeforeStorageSync,
   storageVersion = 0,
+  compressionStatus,
 }) => {
   const { t, locale, localePref, changeLocale } = useI18n();
   const [settingsTab, setSettingsTab] = useState('llm');
@@ -200,6 +206,8 @@ const Settings = ({
   const [dataExporting, setDataExporting] = useState(false);
   const [dataImporting, setDataImporting] = useState(false);
   const [dataMessage, setDataMessage] = useState(null);
+  const [sessionCompression, setSessionCompression] = useState(readSessionCompression);
+  const [compressionSaving, setCompressionSaving] = useState(false);
   const [dataStorageStats, setDataStorageStats] = useState({
     loading: false,
     error: null,
@@ -207,6 +215,7 @@ const Settings = ({
     totalBytes: 0,
   });
   const [factoryResetting, setFactoryResetting] = useState(false);
+  const dataBusy = dataExporting || dataImporting || factoryResetting || compressionSaving;
   const dataOperationBusyRef = useRef(false);
   const zipInputRef = useRef(null);
   const [localNickname, setLocalNickname] = useState(userNickname || '');
@@ -467,6 +476,13 @@ const Settings = ({
 
   useEffect(() => {
     if (!show || settingsTab !== 'data') return;
+    const refreshCompression = () => setSessionCompression(readSessionCompression());
+    refreshCompression();
+    return config.subscribe(refreshCompression);
+  }, [show, settingsTab, storageVersion]);
+
+  useEffect(() => {
+    if (!show || settingsTab !== 'data' || compressionStatus?.running) return;
 
     let canceled = false;
     setDataStorageStats((prev) => ({ ...prev, loading: true, error: null }));
@@ -485,7 +501,7 @@ const Settings = ({
     return () => {
       canceled = true;
     };
-  }, [show, settingsTab, storageVersion]);
+  }, [show, settingsTab, storageVersion, compressionStatus]);
 
   const handleToolToggle = async (toolName, enabled) => {
     await setToolEnabled(toolName, enabled);
@@ -989,6 +1005,25 @@ const Settings = ({
     }
   });
 
+  const saveSessionCompression = async (patch) => {
+    if (dataOperationBusyRef.current) return;
+    dataOperationBusyRef.current = true;
+    setCompressionSaving(true);
+    setDataMessage(null);
+    try {
+      // A queued sync or import may have changed the other field.
+      await enqueueStorageOperation(() => config.set('sessionCompression', {
+        ...readSessionCompression(),
+        ...patch,
+      }));
+    } catch (err) {
+      setDataMessage({ type: 'error', text: t('dataSettings.compressionSaveFailed', { error: err.message }) });
+    } finally {
+      setCompressionSaving(false);
+      dataOperationBusyRef.current = false;
+    }
+  };
+
   const requestStorageProtection = async () => {
     setStoragePersistenceBusy(true);
     try {
@@ -1050,6 +1085,8 @@ const Settings = ({
       setSyncBusy(null);
     }
   };
+
+  const dayFormat = useMemo(() => new Intl.RelativeTimeFormat(locale), [locale]);
 
   if (!show) return null;
 
@@ -1823,7 +1860,12 @@ const Settings = ({
               <p className="settings-desc">{t('dataSettings.desc')}</p>
 
               {dataMessage && (
-                <p className={`settings-${dataMessage.type === 'error' ? 'error' : 'success'}`}>{dataMessage.text}</p>
+                <p
+                  role={dataMessage.type === 'error' ? 'alert' : 'status'}
+                  className={`settings-${dataMessage.type === 'error' ? 'error' : 'success'}`}
+                >
+                  {dataMessage.text}
+                </p>
               )}
 
               <div className="data-storage-card">
@@ -1855,6 +1897,48 @@ const Settings = ({
               <div className="data-actions">
                 <div className="data-action-card">
                   <div className="data-action-icon">
+                    <MessageSquare width={24} height={24} />
+                  </div>
+                  <div className="data-action-info">
+                    <div className="data-compression-header">
+                      <span className="data-action-title">{t('dataSettings.compressionTitle')}</span>
+                      <label className="skill-toggle">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label={t('dataSettings.compressionTitle')}
+                          checked={sessionCompression.enabled}
+                          disabled={dataBusy}
+                          onChange={(e) => saveSessionCompression({ enabled: e.target.checked })}
+                        />
+                        <span className="skill-toggle-slider" />
+                      </label>
+                    </div>
+                    <span className="data-action-desc">{t('dataSettings.compressionDesc')}</span>
+                    {compressionStatus?.running && (
+                      <span role="status" className="data-action-desc">{t('dataSettings.compressing')}</span>
+                    )}
+                    {Boolean(compressionStatus?.failed) && (
+                      <span role="alert" className="settings-error">{t('dataSettings.compressionFailed')}</span>
+                    )}
+                    <div className="data-compression-age">
+                      <span>{t('dataSettings.compressionAge')}</span>
+                      <Select
+                        ariaLabel={t('dataSettings.compressionAge')}
+                        value={sessionCompression.days}
+                        disabled={dataBusy}
+                        onChange={(days) => saveSessionCompression({ days: Number(days) })}
+                      >
+                        {SESSION_COMPRESSION_DAYS.map((days) => (
+                          <option key={days} value={days}>{dayFormat.format(-days, 'day')}</option>
+                        ))}
+                      </Select>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="data-action-card">
+                  <div className="data-action-icon">
                     <UploadCloud width={24} height={24} />
                   </div>
                   <div className="data-action-info">
@@ -1863,7 +1947,7 @@ const Settings = ({
                   </div>
                   <button
                     className="data-action-btn"
-                    disabled={dataExporting || dataImporting || factoryResetting}
+                    disabled={dataBusy}
                     onClick={async () => {
                       if (dataOperationBusyRef.current) return;
                       dataOperationBusyRef.current = true;
@@ -1941,7 +2025,7 @@ const Settings = ({
                   />
                   <button
                     className="data-action-btn"
-                    disabled={dataExporting || dataImporting || factoryResetting}
+                    disabled={dataBusy}
                     onClick={() => zipInputRef.current?.click()}
                   >
                     {dataImporting ? t('dataSettings.importing') : t('dataSettings.import')}
@@ -1958,7 +2042,7 @@ const Settings = ({
                   </div>
                   <button
                     className="data-action-btn danger"
-                    disabled={dataExporting || dataImporting || factoryResetting}
+                    disabled={dataBusy}
                     onClick={async () => {
                       if (dataOperationBusyRef.current) return;
                       if (!window.confirm(t('dataSettings.factoryResetConfirm'))) return;

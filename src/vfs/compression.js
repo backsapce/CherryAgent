@@ -25,8 +25,18 @@ export function gzipSupported() {
     && typeof Response === 'function';
 }
 
-async function pipeThroughCodec(bytes, Codec) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new Codec(GZIP_FORMAT));
+async function pipeThroughCodec(bytes, Codec, maxBytes) {
+  let stream = new Blob([bytes]).stream().pipeThrough(new Codec(GZIP_FORMAT));
+  if (maxBytes != null) {
+    let remaining = maxBytes;
+    stream = stream.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        remaining -= chunk.byteLength;
+        if (remaining < 0) throw new Error('Decompressed session exceeds the size limit');
+        controller.enqueue(chunk);
+      },
+    }));
+  }
   const buffer = await new Response(stream).arrayBuffer();
   return new Uint8Array(buffer);
 }
@@ -37,8 +47,8 @@ export async function gzipText(text) {
 }
 
 /** Decompress gzip bytes back to UTF-8 text. */
-export async function gunzipText(bytes) {
-  const text = new TextDecoder().decode(await pipeThroughCodec(bytes, DecompressionStream));
+export async function gunzipText(bytes, maxBytes) {
+  const text = new TextDecoder().decode(await pipeThroughCodec(bytes, DecompressionStream, maxBytes));
   return text;
 }
 
@@ -48,6 +58,6 @@ export async function gzipJson(value) {
 }
 
 /** Decompress gzip bytes and parse the JSON payload. */
-export async function gunzipJson(bytes) {
-  return JSON.parse(await gunzipText(bytes));
+export async function gunzipJson(bytes, maxBytes) {
+  return JSON.parse(await gunzipText(bytes, maxBytes));
 }

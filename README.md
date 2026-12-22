@@ -354,6 +354,15 @@ cherry-agent/
   workspace/
 ```
 
+**Settings → Data → Compress older sessions** enables lossless gzip compression
+for conversations created more than the selected number of days ago (default
+15). It is off by default. The app checks on startup, after sync or import,
+when the setting changes, and hourly while open. Each session keeps its
+existing `sessions/<id>.json` path across devices. Opening a compressed session
+decodes it on demand. Turning compression off leaves existing compressed
+sessions readable and compressed. Update all synced clients before enabling
+this option. ZIP exports still contain ordinary JSON message arrays.
+
 Agent Node commands and file APIs use the same workspace root: `AGENT_WORKING_DIR`. Set `AGENT_FILES_DIR` only if you want file APIs to use a different root.
 
 ## Development Notes

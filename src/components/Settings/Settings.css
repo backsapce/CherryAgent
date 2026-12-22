@@ -1121,6 +1121,42 @@
   line-height: 1.4;
 }
 
+.data-compression-header,
+.data-compression-age {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.data-compression-header {
+  justify-content: space-between;
+}
+
+.data-compression-header .skill-toggle {
+  margin: 0;
+}
+
+.data-compression-header input:disabled + .skill-toggle-slider {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.data-compression-age {
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.data-compression-age .cherry-select {
+  width: 120px;
+}
+
+.data-compression-age .cherry-select-trigger {
+  padding: 6px 9px;
+  font-size: 12px;
+}
+
 .data-action-btn {
   flex-shrink: 0;
   padding: 7px 18px;

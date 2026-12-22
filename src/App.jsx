@@ -49,6 +49,7 @@ import {
   snapshotSessions,
   sortSessions,
 } from './sessionRefresh';
+import { useSessionCompression } from './useSessionCompression';
 import { createSessionSaveCoordinator } from './sessionPersistence';
 import {
   DEFAULT_FOLDER_HIDDEN_KEY,
@@ -364,6 +365,7 @@ function App() {
   const [sessionLlmProfiles, setSessionLlmProfiles] = useState({}); // { sessionId -> llmProfileId }
   const [currentLlmProfileId, setCurrentLlmProfileId] = useState(null);
   const [storageVersion, setStorageVersion] = useState(0);
+  const compressionStatus = useSessionCompression(loaded, storageVersion);
   const [messageQueue, setMessageQueue] = useState([]);
   // Pending tool-permission prompts: { sessionId, permission, resolve }.
   // The agent loop blocks on the resolver until the user decides.
@@ -3509,6 +3511,7 @@ function App() {
         onStorageRestored={refreshFromStorage}
         onBeforeStorageSync={beginSessionStorageBarrier}
         storageVersion={storageVersion}
+        compressionStatus={compressionStatus}
       />
       {showFileManage && (
         <Suspense fallback={null}>
