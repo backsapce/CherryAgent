@@ -143,17 +143,23 @@ function renderMarkdownElement(content, { streamBlur = false } = {}) {
   return renderMarkdown(content);
 }
 
+// Cap Markdown parsing at 25 Hz. Count from the previous render so a
+// sparse sandbox push doesn't have to wait another full throttle window.
+const STREAM_MARKDOWN_INTERVAL_MS = 40;
 const StreamingMarkdown = memo(function StreamingMarkdown({ content }) {
   const [displayed, setDisplayed] = useState(content);
+  const lastRender = useRef(0);
+  useLayoutEffect(() => { lastRender.current = performance.now(); }, [displayed]);
   const latest = useRef(content);
   const timer = useRef(null);
   useLayoutEffect(() => { latest.current = content; }, [content]);
   useEffect(() => {
     if (timer.current !== null || content === displayed) return;
+    const remaining = STREAM_MARKDOWN_INTERVAL_MS - (performance.now() - lastRender.current);
     timer.current = setTimeout(() => {
       timer.current = null;
       setDisplayed(latest.current);
-    }, 120);
+    }, Math.max(0, remaining));
   }, [content, displayed]);
   useEffect(() => () => clearTimeout(timer.current), []);
   return useMemo(() => renderMarkdown(displayed, true), [displayed]);

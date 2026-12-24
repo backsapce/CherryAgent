@@ -1464,9 +1464,15 @@ test('sandbox runs execute concurrently with isolated events, cancellation, and 
 
     active.get('session-one').emit({ type: 'text-delta', text: 'one-only' });
     active.get('session-two').emit({ type: 'text-delta', text: 'two-first' });
-    // Streaming deltas coalesce on a short window before they land in the
-    // event log; give the batch time to flush.
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Wait for the first deltas to commit on both independent write queues.
+    for (const id of [first.id, second.id]) {
+      const committed = deferred();
+      const unsubscribe = manager.subscribe(id, 0, ({ events }) => {
+        if (events?.length) committed.resolve();
+      });
+      await committed.promise;
+      unsubscribe();
+    }
     assert.deepEqual(manager.get(first.id).events.map((event) => event.text), ['one-only']);
     assert.deepEqual(manager.get(second.id).events.map((event) => event.text), ['two-first']);
 
@@ -1487,7 +1493,6 @@ test('sandbox runs execute concurrently with isolated events, cancellation, and 
     const completed = await waitForRunStatus(manager, second.id, 'idle');
 
     assert.deepEqual(completed.result, { content: 'session two completed' });
-    // The 150ms coalescing flush between the two deltas keeps them separate.
     assert.deepEqual(manager.get(second.id).events.map((event) => event.text), [
       'two-first',
       'two-after-abort',
@@ -2144,6 +2149,63 @@ test('run subscriptions replay past the cursor and push live updates', async () 
   }
 });
 
+test('first visible text and reasoning bypass the timer, later deltas batch for 50ms', async (t) => {
+  const runsDir = mkdtempSync(join(tmpdir(), 'cherry-first-delta-'));
+  const started = deferred();
+  const finish = deferred();
+  const manager = createManager(runsDir, {
+    createModel: () => ({}),
+    runAgent: ({ onEvent }) => {
+      started.resolve(onEvent);
+      return finish.promise;
+    },
+    appendEventLog: async () => {},
+  });
+  const run = await manager.start({
+    sessionId: 'first-delta',
+    messages: [{ role: 'user', content: 'talk' }],
+    modelConfig: { provider: 'openai', model: 'test', apiKey: 'test' },
+  });
+  const emit = await started.promise;
+  const received = [];
+  const unsubscribe = manager.subscribe(run.id, 0, ({ events }) => {
+    if (events) received.push(...events);
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+    return received.map((event) => event.text);
+  };
+  try {
+    const reasoning = { type: 'reasoning-delta', segmentId: 'r' };
+    emit({ ...reasoning, text: '', newSegment: true });
+    emit({ ...reasoning, text: 'a' });
+    emit({ ...reasoning, text: 'b' });
+    assert.deepEqual(await tick(0), ['a']);
+    assert.equal(received[0].newSegment, true);
+    emit({ ...reasoning, text: 'c' });
+    assert.deepEqual(await tick(49), ['a']);
+    assert.deepEqual(await tick(1), ['a', 'bc']);
+    emit({ ...reasoning, text: 'd' });
+    assert.deepEqual(await tick(0), ['a', 'bc']);
+    const text = { type: 'text-delta', segmentId: 'answer' };
+    emit({ ...text, text: 'e' });
+    emit({ ...text, text: 'f' });
+    assert.deepEqual(await tick(0), ['a', 'bc', 'd', 'e']);
+    emit({ ...text, segmentId: 'next', text: 'g' });
+    assert.deepEqual(await tick(0), ['a', 'bc', 'd', 'e', 'f', 'g']);
+    assert.deepEqual(received.map((event) => event.remoteSequence), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(manager.get(run.id).events, received);
+  } finally {
+    t.mock.timers.reset();
+    finish.resolve({ content: 'efg' });
+    await waitForRunStatus(manager, run.id, 'idle');
+    unsubscribe();
+    rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
 test('streaming deltas coalesce into batched log entries', async () => {
   const runsDir = mkdtempSync(join(tmpdir(), 'cherry-coalesce-'));
   try {
@@ -2419,6 +2481,38 @@ test('async event writes publish only after commit and finish in order', async (
   } finally {
     gate.resolve();
     unsubscribe?.();
+    rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test('slow event diagnostics separate queue and write latency without logging content or flooding', async (t) => {
+  const runsDir = mkdtempSync(join(tmpdir(), 'cherry-slow-events-'));
+  const warn = t.mock.method(console, 'warn', () => {});
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock);
+  try {
+    const manager = createManager(runsDir, {
+      createModel: () => ({}),
+      appendEventLog: async () => { clock += 65; },
+      runAgent: async ({ onEvent }) => {
+        onEvent({ type: 'text-start', segmentId: 'one' });
+        onEvent({ type: 'text-delta', segmentId: 'one', text: 'private' });
+        onEvent({ type: 'text-end', segmentId: 'one' });
+        return { content: 'private' };
+      },
+    });
+    const run = await manager.start({
+      sessionId: 'slow-events',
+      messages: [{ role: 'user', content: 'hello' }],
+      modelConfig: { provider: 'openai', model: 'test', apiKey: 'test' },
+    });
+    await waitForRunStatus(manager, run.id, 'idle');
+    assert.equal(warn.mock.callCount(), 1);
+    assert.deepEqual(warn.mock.calls[0].arguments, [
+      `Slow agent event write for ${run.id}`,
+      { seq: 2, pending: 2, queueMs: 65, writeMs: 65 },
+    ]);
+  } finally {
     rmSync(runsDir, { recursive: true, force: true });
   }
 });

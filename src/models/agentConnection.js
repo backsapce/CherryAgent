@@ -21,8 +21,8 @@ const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
-const PING_INTERVAL_MS = 20_000;
-const PING_TIMEOUT_MS = 10_000;
+const PING_INTERVAL_MS = 10_000;
+const PING_TIMEOUT_MS = 5_000;
 const PING_FAILURES_BEFORE_RESET = 2;
 // While a large request frame (e.g. a run.start carrying image attachments) is
 // still queued in the browser's send buffer, ping replies cannot overtake it.
@@ -178,7 +178,7 @@ export class AgentWsConnection {
     this.reconnectTimer = null;
     this.reconnectAttempts = 0;
     this.pingTimer = null;
-    this.pingFailures = 0;
+    this.removeVisibilityListener = null;
     this.keepAliveCount = 0;
     this.closedByUser = false;
     this.#resolveReady = null;
@@ -236,14 +236,6 @@ export class AgentWsConnection {
     });
     this.readyPromise.catch(() => {});
 
-    const settleReady = (fn, value) => {
-      clearTimeout(this.handshakeTimer);
-      this.handshakeTimer = null;
-      this.#resolveReady = null;
-      this.#rejectReady = null;
-      fn(value);
-    };
-
     this.handshakeTimer = setTimeout(() => {
       if (this.generation !== generation) return;
       try { this.socket?.close(); } catch { /* ignore */ }
@@ -253,7 +245,7 @@ export class AgentWsConnection {
     try {
       socket = new this.WebSocketImpl(this.wsUrl);
     } catch (error) {
-      settleReady(this.#rejectReady, connectionLostError(`Could not open agent connection: ${error.message}`));
+      this.#settleReady(this.#rejectReady, connectionLostError(`Could not open agent connection: ${error.message}`));
       this.socket = null;
       this.#setState('closed');
       return;
@@ -268,21 +260,15 @@ export class AgentWsConnection {
 
     socket.addEventListener('message', (event) => {
       if (this.generation !== generation) return;
-      this.#handleMessage(event.data, generation, settleReady);
+      this.#handleMessage(event.data, generation);
     });
 
     socket.addEventListener('close', (event) => {
       if (this.generation !== generation) return;
-      this.socket = null;
-      this.#stopPing();
-      if (this.#rejectReady) {
-        settleReady(this.#rejectReady, connectionLostError('Could not reach the agent server'));
-      }
       // Surface why the server closed (e.g. 1009 "WebSocket frame too large")
       // instead of a bare "connection closed" that hides the real cause.
       const detail = Number(event?.code) ? ` (${event.code}${event.reason ? `: ${event.reason}` : ''})` : '';
-      this.#failPending(connectionLostError(`Agent server connection closed${detail}`));
-      this.#scheduleReconnect(generation);
+      this.#disconnect(connectionLostError(`Agent server connection closed${detail}`));
     });
 
     socket.addEventListener('error', () => {
@@ -291,7 +277,15 @@ export class AgentWsConnection {
     });
   }
 
-  #handleMessage(data, generation, settleReady) {
+  #settleReady(fn, value) {
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
+    this.#resolveReady = null;
+    this.#rejectReady = null;
+    fn(value);
+  }
+
+  #handleMessage(data, generation) {
     if (data instanceof ArrayBuffer) {
       this.#handleBinary(new Uint8Array(data));
       return;
@@ -311,19 +305,18 @@ export class AgentWsConnection {
     if (!message || typeof message !== 'object') return;
 
     if (message.id === this.helloRequestId && this.#resolveReady) {
-      const resolve = this.#resolveReady;
       if (message.ok) {
         this.welcome = message.data ?? {};
         this.reconnectAttempts = 0;
+        this.#settleReady(this.#resolveReady, this.welcome);
         if (this.welcome.authenticated) {
-          this.#setState('connected');
           this.#startPing();
+          this.#setState('connected');
         } else {
           this.#setState('needsAuth');
         }
-        settleReady(resolve, this.welcome);
       } else {
-        settleReady(this.#rejectReady, requestError(message.error || 'Agent hello failed', message.code));
+        this.#settleReady(this.#rejectReady, requestError(message.error || 'Agent hello failed', message.code));
         this.#setState('closed');
       }
       return;
@@ -340,8 +333,8 @@ export class AgentWsConnection {
         // this flip every later request would still be gated as needsAuth.
         if (entry.type === 'connect' && this.state === 'needsAuth') {
           this.welcome = { ...(this.welcome || {}), authenticated: true, needsAuth: false };
-          this.#setState('connected');
           this.#startPing();
+          this.#setState('connected');
         }
         entry.resolve(message.data ?? {});
       } else {
@@ -401,6 +394,24 @@ export class AgentWsConnection {
     }
   }
 
+  #disconnect(error) {
+    // A half-open socket can stay in CLOSING for a long time. Retire it now
+    // so subscribers can reattach and a late close cannot fire a second time.
+    this.generation += 1;
+    const generation = this.generation;
+    const socket = this.socket;
+    this.socket = null;
+    this.#stopPing();
+    if (this.#rejectReady) {
+      this.#settleReady(this.#rejectReady, connectionLostError('Could not reach the agent server'));
+    }
+    if (socket && socket.readyState !== this.WebSocketImpl.CLOSED) {
+      try { socket.close(); } catch { /* ignore */ }
+    }
+    this.#failPending(error);
+    this.#scheduleReconnect(generation);
+  }
+
   #failPending(error) {
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer);
@@ -414,6 +425,7 @@ export class AgentWsConnection {
     this.streamReceivers.clear();
     const subscribers = [...this.subscribers.values()];
     this.subscribers.clear();
+    this.#setState('closed');
     for (const subscriber of subscribers) {
       try {
         subscriber.onError?.(error);
@@ -421,7 +433,6 @@ export class AgentWsConnection {
         // Subscriber error handlers must not break reconnection.
       }
     }
-    this.#setState('closed');
   }
 
   #scheduleReconnect(generation) {
@@ -454,31 +465,45 @@ export class AgentWsConnection {
 
   #startPing() {
     this.#stopPing();
-    this.pingFailures = 0;
-    this.pingTimer = setInterval(() => {
-      if (this.state !== 'connected') return;
-      this.request('ping', {}, { timeoutMs: PING_TIMEOUT_MS })
-        .then(() => { this.pingFailures = 0; })
-        .catch(() => {
-          if (this.state !== 'connected') return;
-          // A large queued frame blocks ping replies (single ordered stream);
-          // while the send buffer is draining the socket is busy, not dead.
-          if ((this.socket?.bufferedAmount || 0) > PING_SEND_BUFFER_BUSY_BYTES) return;
-          this.pingFailures += 1;
-          if (this.pingFailures >= PING_FAILURES_BEFORE_RESET) {
-            // The socket is dead even though no close event arrived (common
-            // after sleep/network change). Force-close to trigger reconnect.
-            try { this.socket?.close(); } catch { /* ignore */ }
-          }
-        });
-    }, PING_INTERVAL_MS);
+    const generation = this.generation;
+    let inFlight = false;
+    let failures = 0;
+    const ping = async () => {
+      if (inFlight || this.generation !== generation || this.state !== 'connected') return;
+      inFlight = true;
+      try {
+        await this.#sendRequest('ping', {}, PING_TIMEOUT_MS);
+        failures = 0;
+      } catch {
+        if (this.generation !== generation || this.state !== 'connected') return;
+        // A large queued frame blocks ping replies (single ordered stream).
+        if ((this.socket?.bufferedAmount || 0) > PING_SEND_BUFFER_BUSY_BYTES) return;
+        failures += 1;
+        if (failures >= PING_FAILURES_BEFORE_RESET) {
+          this.#disconnect(connectionLostError('Agent server heartbeat failed'));
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    this.pingTimer = setInterval(ping, PING_INTERVAL_MS);
+    const page = globalThis.document;
+    if (page?.addEventListener) {
+      const onVisibilityChange = () => {
+        if (page.visibilityState === 'visible') void ping();
+      };
+      page.addEventListener('visibilitychange', onVisibilityChange);
+      this.removeVisibilityListener = () => page.removeEventListener('visibilitychange', onVisibilityChange);
+    }
   }
 
   #stopPing() {
-    if (this.pingTimer) {
+    if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    this.removeVisibilityListener?.();
+    this.removeVisibilityListener = null;
   }
 
   /**
@@ -504,6 +529,10 @@ export class AgentWsConnection {
         401
       );
     }
+    return this.#sendRequest(type, payload, timeoutMs, signal);
+  }
+
+  #sendRequest(type, payload, timeoutMs, signal) {
     const id = nextRequestId();
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -646,12 +675,7 @@ export class AgentWsConnection {
   close() {
     this.closedByUser = true;
     this.#clearReconnectTimer();
-    this.#stopPing();
-    clearTimeout(this.handshakeTimer);
-    this.#failPending(connectionLostError('Connection closed'));
-    try { this.socket?.close(); } catch { /* ignore */ }
-    this.socket = null;
-    this.#setState('closed');
+    this.#disconnect(connectionLostError('Connection closed'));
   }
 }
 

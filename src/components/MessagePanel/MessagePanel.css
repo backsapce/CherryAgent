@@ -598,7 +598,7 @@
 /* Codex-style blur-in: freshly streamed words resolve from blurred to clear
    while older words keep their DOM nodes, so the animation plays once each. */
 .stream-blur-word {
-  animation: stream-blur-in 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: stream-blur-in 0.15s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 @keyframes stream-blur-in {

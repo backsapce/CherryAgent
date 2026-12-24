@@ -48,7 +48,9 @@ const TERMINAL_RUN_STATUSES = new Set(['completed', 'error', 'aborted', 'interru
 // are coalesced into batches before they touch the ndjson log or a push so
 // the per-event JSON envelope stops multiplying the byte cost ~30x.
 const COALESCED_DELTA_TYPES = new Set(['text-delta', 'reasoning-delta']);
-const DELTA_COALESCE_MS = 100;
+const DELTA_COALESCE_MS = 50;
+const SLOW_EVENT_WRITE_MS = 100;
+const EVENT_WARNING_INTERVAL_MS = 30_000;
 const DELTA_COALESCE_CHARS = 32 * 1024;
 const MAX_RUNTIME_FILES = 500;
 const MAX_RUNTIME_FILE_BYTES = 256 * 1024;
@@ -277,13 +279,25 @@ export function createAgentRunManager({
     writer.sequence = seq;
     writer.bytes += lineBytes;
     writer.pending += 1;
+    const queuedAt = performance.now();
     writer.tail = writer.tail.then(async () => {
+      const startedAt = performance.now();
       // Repair on the append queue so replay does not require write access.
       if (run.repairEventLog) {
         await run.repairEventLog();
         run.repairEventLog = null;
       }
       await appendEventLog(join(runsDir, `${run.id}.events.ndjson`), line, { encoding: 'utf8', mode: 0o600 });
+      const committedAt = performance.now();
+      // Bound the log volume during a backlog and never log event contents.
+      if (committedAt - queuedAt >= SLOW_EVENT_WRITE_MS && committedAt >= (writer.nextWarningAt ?? 0)) {
+        writer.nextWarningAt = committedAt + EVENT_WARNING_INTERVAL_MS;
+        console.warn(`Slow agent event write for ${run.id}`, {
+          seq, pending: writer.pending,
+          queueMs: Math.round(startedAt - queuedAt),
+          writeMs: Math.round(committedAt - startedAt),
+        });
+      }
       // Parse the captured line so mutable provider objects cannot change the
       // replay payload after it was serialized for disk.
       const entry = JSON.parse(line);
@@ -349,11 +363,11 @@ export function createAgentRunManager({
   pruneExpiredRuns();
 
   /**
-   * Batch same-segment streaming deltas on a time/size window. Any other
-   * event type flushes first so relative ordering is preserved. The timer
-   * flush routes errors into the run's abort instead of the event loop.
+   * Publish the first text of each segment immediately, then batch on a
+   * time/size window. Flush before other events to preserve their order.
    */
   const createDeltaCoalescer = (run, turnNumber) => {
+    let segment = null;
     let pending = null;
     let timer = null;
     const flush = () => {
@@ -368,14 +382,22 @@ export function createAgentRunManager({
     };
     return {
       offer(event) {
-        if (
-          pending
-          && (pending.type !== event.type
-            || pending.segmentId !== event.segmentId
-            || pending.stepId !== event.stepId)
-        ) flush();
-        if (!pending) {
+        if (!segment || segment.type !== event.type
+          || segment.segmentId !== event.segmentId || segment.stepId !== event.stepId) {
+          flush();
+          segment = { type: event.type, segmentId: event.segmentId, stepId: event.stepId, started: false };
+        }
+        if (pending) {
+          pending.text = (pending.text || '') + (event.text || '');
+          pending.newSegment = pending.newSegment || event.newSegment;
+        } else {
           pending = { ...event };
+        }
+        // An empty provider delta must not consume the first visible update.
+        if (pending.text && (!segment.started || pending.text.length >= DELTA_COALESCE_CHARS)) {
+          segment.started = true;
+          flush();
+        } else if (!timer) {
           timer = setTimeout(() => {
             try {
               flush();
@@ -384,13 +406,12 @@ export function createAgentRunManager({
             }
           }, DELTA_COALESCE_MS);
           timer.unref?.();
-        } else {
-          pending.text = (pending.text || '') + (event.text || '');
-          pending.newSegment = pending.newSegment || event.newSegment;
         }
-        if ((pending.text || '').length >= DELTA_COALESCE_CHARS) flush();
       },
-      flush,
+      flush() {
+        flush();
+        segment = null;
+      },
     };
   };
 

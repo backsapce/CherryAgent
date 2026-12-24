@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
+import { setImmediate } from 'node:timers/promises';
 
 // Browser-global mocks, mirroring agent.test.js: agentConnection resolves
 // WebSocket URLs against window.location and talks to WebSocket instances.
@@ -95,16 +97,43 @@ async function authenticatedConn(getToken = () => 'token-1') {
     WebSocketImpl: MockWebSocket,
   });
   const promise = conn.ready();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  MockWebSocket.instances[0].serverOpen();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  MockWebSocket.instances[0].serverMessage({
-    id: MockWebSocket.instances[0].sentJson()[0].id,
+  welcome(MockWebSocket.instances[0]);
+  await promise;
+  return conn;
+}
+
+function welcome(socket) {
+  socket.serverOpen();
+  socket.serverMessage({
+    id: socket.sentRequest('hello').id,
     ok: true,
     data: { authenticated: true, needsAuth: false, capabilities: { wsProtocol: 1 } },
   });
-  await promise;
-  return conn;
+}
+
+async function heartbeatFixture(t) {
+  installBrowserMocks();
+  const originalDocument = globalThis.document;
+  const page = new EventTarget();
+  globalThis.document = page;
+  t.after(() => {
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+    restoreBrowserMocks();
+  });
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const conn = await authenticatedConn();
+  t.after(() => conn.close());
+  const tick = async (ms) => {
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  };
+  const visibility = (state) => {
+    page.visibilityState = state;
+    page.dispatchEvent(new Event('visibilitychange'));
+  };
+  const listeners = () => getEventListeners(page, 'visibilitychange').length;
+  return { conn, socket: MockWebSocket.instances[0], tick, visibility, listeners };
 }
 
 test('connection performs hello and resolves requests by id', async () => {
@@ -131,6 +160,7 @@ test('connection performs hello and resolves requests by id', async () => {
     socket.serverMessage({ id: request.id, ok: true, data: { pong: true } });
     assert.deepEqual(await promise, { pong: true });
     assert.equal(conn.state, 'connected');
+    conn.close();
   } finally {
     restoreBrowserMocks();
   }
@@ -272,6 +302,124 @@ test('unanswered requests time out with TimeoutError', async () => {
   } finally {
     restoreBrowserMocks();
   }
+});
+
+test('two missed 10s heartbeats with 5s deadlines notify subscribers even if close stalls', async (t) => {
+  const { conn, socket, tick, listeners } = await heartbeatFixture(t);
+  conn.keepAlive();
+  t.mock.method(socket, 'close', () => { socket.readyState = MockWebSocket.CLOSING; });
+  const errors = [];
+  const sub = conn.subscribe({
+    request: 'run.subscribe',
+    onData: () => {},
+    onError: (error) => errors.push(error),
+  });
+  await setImmediate();
+  socket.serverMessage({ id: socket.sentRequest('run.subscribe').id, ok: true });
+  await sub.ready;
+
+  await tick(9_999);
+  assert.equal(socket.sentRequest('ping'), undefined);
+  await tick(1);
+  const first = socket.sentRequest('ping');
+  assert.ok(first);
+  await tick(5_000);
+  assert.equal(conn.state, 'connected');
+  await tick(5_000);
+  assert.notEqual(socket.sentRequest('ping').id, first.id);
+  const pending = assert.rejects(conn.request('job.get'), { code: 'AGENT_CONNECTION_LOST' });
+  await tick(4_999);
+  assert.equal(errors.length, 0);
+  assert.equal(socket.readyState, MockWebSocket.OPEN);
+  await tick(1);
+  assert.equal(socket.readyState, MockWebSocket.CLOSING);
+  assert.equal(listeners(), 0);
+  assert.equal(conn.state, 'connecting');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, 'AGENT_CONNECTION_LOST');
+  await pending;
+
+  await tick(1_000); // First reconnect delay includes jitter.
+  const next = MockWebSocket.instances[1];
+  welcome(next);
+  socket.emitClose();
+  assert.equal(conn.state, 'connected');
+  assert.equal(listeners(), 1);
+  assert.equal(errors.length, 1);
+});
+
+test('visible pages probe immediately and share one in-flight ping with the interval', async (t) => {
+  const { conn, socket, tick, visibility, listeners } = await heartbeatFixture(t);
+  assert.equal(listeners(), 1);
+  visibility('hidden');
+  await tick(9_000);
+  assert.equal(socket.sentRequest('ping'), undefined);
+  visibility('visible');
+  await tick(0);
+  const ping = socket.sentRequest('ping');
+  assert.ok(ping);
+  visibility('hidden');
+  visibility('visible');
+  await tick(1_000);
+  assert.equal(socket.sentRequest('ping').id, ping.id);
+  socket.serverMessage({ id: ping.id, ok: true });
+  await tick(0);
+  visibility('visible');
+  await tick(0);
+  assert.notEqual(socket.sentRequest('ping').id, ping.id);
+  conn.close();
+  assert.equal(listeners(), 0);
+  visibility('visible');
+  await tick(10_000);
+  assert.equal(MockWebSocket.instances.length, 1);
+});
+
+test('queued uploads do not count as missed heartbeats and success breaks a failure streak', async (t) => {
+  const { conn, socket, tick } = await heartbeatFixture(t);
+  const miss = async () => {
+    await tick(5_000);
+    await tick(5_000);
+  };
+  socket.bufferedAmount = 1024 * 1024;
+  await tick(5_000);
+  await miss();
+  await miss();
+  socket.bufferedAmount = 0;
+  await miss();
+  assert.equal(conn.state, 'connected');
+  await tick(5_000);
+  socket.serverMessage({ id: socket.sentRequest('ping').id, ok: true });
+  await tick(5_000);
+  await miss();
+  assert.equal(conn.state, 'connected');
+  await miss();
+  assert.equal(conn.state, 'closed');
+});
+
+test('a dropped socket cannot affect a replacement while its ping rejection is pending', async (t) => {
+  const { conn, socket, tick, visibility, listeners } = await heartbeatFixture(t);
+  await tick(10_000);
+  await tick(5_000);
+  await tick(5_000);
+  socket.emitClose();
+  assert.equal(listeners(), 0);
+  const ready = conn.ready();
+  const next = MockWebSocket.instances[1];
+  welcome(next);
+  visibility('visible');
+  await ready;
+  await tick(0);
+  const ping = next.sentRequest('ping');
+  assert.ok(ping);
+  assert.equal(listeners(), 1);
+  visibility('visible');
+  await tick(5_000);
+  assert.equal(next.sentRequest('ping').id, ping.id);
+  assert.equal(conn.state, 'connected');
+  await tick(5_000);
+  await tick(5_000);
+  assert.equal(conn.state, 'closed');
+  assert.equal(listeners(), 0);
 });
 
 test('connection loss fails pending requests and subscriptions', async () => {
