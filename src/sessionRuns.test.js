@@ -4,6 +4,7 @@ import {
   createSessionRunOutcome,
   createSessionRunRegistry,
   getSessionRunStatus,
+  getViewedRunOutcome,
   markSessionRunRead,
 } from './sessionRuns.js';
 
@@ -128,14 +129,42 @@ test('history shows the latest outcome until that session is opened', () => {
   assert.equal(getSessionRunStatus(markSessionRunRead(failed, failed.lastRunOutcome), false), null);
 });
 
-test('opening during a run or against a stale outcome leaves a newer result unread', () => {
+test('results arriving in the open session stay read after switching away and reloading', () => {
+  const open = { id: 'a', messages: [{ id: 'reply-a' }] };
+  const background = { id: 'b', lastRunOutcome: createSessionRunOutcome('reply-b', 'completed') };
+  assert.equal(getViewedRunOutcome(open, { running: true }), null);
+
+  for (const status of ['completed', 'error']) {
+    const finished = { ...open, lastRunOutcome: createSessionRunOutcome('reply-a', status) };
+    const viewed = getViewedRunOutcome(finished, { running: false });
+    const read = markSessionRunRead(finished, viewed);
+    assert.equal(read.readRunOutcome, finished.lastRunOutcome);
+    assert.equal(getViewedRunOutcome(read, { running: false }), null);
+    assert.equal(getSessionRunStatus(JSON.parse(JSON.stringify(read)), false), null);
+    assert.equal(getSessionRunStatus(background, false), 'completed');
+  }
+});
+
+test('only a loaded session showing a terminal result can acknowledge it', () => {
+  const metadata = { lastRunOutcome: createSessionRunOutcome('reply-a', 'completed') };
+  const session = { ...metadata, messages: [{ id: 'reply-a' }] };
+  assert.equal(getViewedRunOutcome(undefined, {}), null);
+  assert.equal(getViewedRunOutcome(metadata, {}), null);
+  assert.equal(getViewedRunOutcome(session, { loading: true }), null);
+  assert.equal(getViewedRunOutcome(session, { running: true }), null);
+  assert.equal(getViewedRunOutcome({ ...session, remoteRun: { status: 'waiting' } }, {}), null);
+  assert.equal(getViewedRunOutcome(session, { loading: false }), metadata.lastRunOutcome);
+});
+
+test('a stale acknowledgement cannot clear a newer wake-up result', () => {
   const previous = createSessionRunOutcome('reply-a', 'completed', 10);
   const latest = createSessionRunOutcome('reply-a', 'completed', 20);
-  const session = { lastRunOutcome: latest, readRunOutcome: previous };
+  const session = { messages: [{ id: 'reply-a' }], lastRunOutcome: latest, readRunOutcome: previous };
 
   assert.strictEqual(markSessionRunRead(session, undefined), session);
   assert.strictEqual(markSessionRunRead(session, previous), session);
   assert.equal(getSessionRunStatus(session, false), 'completed');
+  assert.equal(getViewedRunOutcome(session, {}), latest);
 });
 
 test('history distinguishes a detached running sandbox from a scheduled wait', () => {

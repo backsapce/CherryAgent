@@ -60,7 +60,7 @@ import {
   sessionFolderKey,
   sortSessionFolders,
 } from './sessionFolders';
-import { createSessionRunOutcome, createSessionRunRegistry, markSessionRunRead } from './sessionRuns';
+import { createSessionRunOutcome, createSessionRunRegistry, getViewedRunOutcome, markSessionRunRead } from './sessionRuns';
 import { buildWakeupMessage, createOrReplaceTurnWakeup, findNextWakeup } from './agent/wakeup';
 import { WifiOff, Refresh, ChevronRight } from './components/Icons/Icons';
 import { boundContextFilesForPrompt, stripLegacyContextFileSummary } from './contextFiles';
@@ -860,6 +860,25 @@ function App() {
   const activeLlmProfileId = activeSession?.llmProfileId || currentLlmProfileId || activeAgentConfig?.llmProfileId || llm.getActiveProfileId() || firstLlmProfileId;
   const activeSandboxUrl = activeAgentConfig?.sandboxUrl || null;
 
+  // A result can arrive while its session is already open. Acknowledge only
+  // the outcome rendered in the message panel, before the sidebar paints.
+  const viewedOutcome = getViewedRunOutcome(activeSession, {
+    loading: activeSessionLoading,
+    running: activeSessionBusy,
+  });
+  useLayoutEffect(() => {
+    if (!viewedOutcome) return;
+    const markRead = () => {
+      if (document.hidden) return;
+      setSessions((prev) => prev.map((item) => (
+        item.id === activeSessionId ? markSessionRunRead(item, viewedOutcome) : item
+      )));
+    };
+    if (!document.hidden) return markRead();
+    document.addEventListener('visibilitychange', markRead);
+    return () => document.removeEventListener('visibilitychange', markRead);
+  }, [activeSessionId, viewedOutcome]);
+
   const getFirstLlmProfileId = useCallback(() => llm.getProfiles()[0]?.id || null, []);
   const getAgentDefaultLlmId = useCallback((agentId) => {
     if (!agentId) return null;
@@ -1179,7 +1198,7 @@ function App() {
     }
   }, [sessions, activeSessionId, agentList, agentListReady, lastAgentId, currentLlmProfileId, getAgentDefaultLlmId, flushPendingSessionSave, messageQueue, evictSavedBodies]);
 
-  const handleSelectSession = useCallback(async (sessionId, openedOutcome) => {
+  const handleSelectSession = useCallback(async (sessionId) => {
     const requestId = ++sessionLoadRequestRef.current;
     setFailedSessionId(null);
     const sessionIncarnation = sessionIncarnationsRef.current.get(sessionId) || 0;
@@ -1193,11 +1212,6 @@ function App() {
     const llmProfileId = session?.llmProfileId || llm.getActiveProfileId();
     setCurrentLlmProfileId(llmProfileId || null);
     if (session?.messages) {
-      if (openedOutcome) {
-        setSessions((prev) => prev.map((item) => (
-          item.id === sessionId ? markSessionRunRead(item, openedOutcome) : item
-        )));
-      }
       sessionLoadingRequestsRef.current.delete(sessionId);
       setLoadingSessionIds((prev) => {
         if (!prev.has(sessionId)) return prev;
@@ -1254,11 +1268,9 @@ function App() {
       setSessions((prev) => {
         if (!isCurrent()) return prev;
         const retained = preserveLoadedMessages ? prev : evictSavedBodies(prev, sessionId);
-        return retained.map((item) => {
-          if (item.id !== sessionId) return item;
-          const hydrated = item.messages ? item : { ...item, messages: loadedMessages };
-          return markSessionRunRead(hydrated, openedOutcome);
-        });
+        return retained.map((item) => (
+          item.id === sessionId && !item.messages ? { ...item, messages: loadedMessages } : item
+        ));
       });
     } catch (error) {
       console.error(`Failed to load session ${sessionId}:`, error);

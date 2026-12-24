@@ -124,7 +124,6 @@ const SessionItem = ({
   const inputRef = useRef(null);
   const status = getSessionRunStatus(session, running);
   const statusLabel = status ? t(`message.${status}`) : undefined;
-  const openedOutcome = status && status !== 'running' ? session.lastRunOutcome : undefined;
 
   const cancelPress = useCallback(() => {
     clearTimeout(pressRef.current?.timer);
@@ -177,7 +176,7 @@ const SessionItem = ({
       onDragStart={edit ? undefined : onDragStart}
       onDragEnd={onDragEnd}
       onClick={(event) => {
-        if (!edit && event.detail < 2) onSelect(session.id, openedOutcome);
+        if (!edit && event.detail < 2) onSelect(session.id);
       }}
       onDoubleClick={(event) => {
         if (!edit && !event.target.closest('button, input')) startEdit(false);

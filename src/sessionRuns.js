@@ -15,6 +15,12 @@ export function getSessionRunStatus(session, running) {
   return status === 'completed' || status === 'error' ? status : null;
 }
 
+export function getViewedRunOutcome(session, { loading, running }) {
+  if (loading || !session?.messages) return null;
+  const status = getSessionRunStatus(session, running);
+  return status === 'completed' || status === 'error' ? session.lastRunOutcome : null;
+}
+
 export function markSessionRunRead(session, openedOutcome) {
   if (!openedOutcome || session.lastRunOutcome !== openedOutcome || session.readRunOutcome === openedOutcome) {
     return session;
