@@ -1,5 +1,6 @@
 import * as Y from 'yjs';
 import yaml from 'js-yaml';
+import { mergeManualSessionTitle } from '../models/sessionTitle.js';
 
 // Structured updates are stored as nested Y.Map/Y.Array values so older
 // CherryAgent clients can continue reading root.data. New readers use a small
@@ -285,13 +286,13 @@ function mergeData(localValue, incomingValue) {
 
   if (isPlainObject(localValue) && isPlainObject(incomingValue)) {
     const newerRecord = newerTimestampedRecord(localValue, incomingValue);
-    if (newerRecord) return newerRecord;
+    if (newerRecord) return mergeManualSessionTitle(newerRecord, localValue, incomingValue);
 
     const merged = { ...localValue };
     for (const [key, child] of Object.entries(incomingValue)) {
       setOwn(merged, key, mergeData(localValue[key], child));
     }
-    return merged;
+    return mergeManualSessionTitle(merged, localValue, incomingValue);
   }
 
   return stableValueKey(incomingValue) > stableValueKey(localValue) ? incomingValue : localValue;
@@ -445,7 +446,7 @@ function mergeThreeWayNode(base, local, remote, context) {
       );
       if (child !== MISSING) setOwn(merged, key, child);
     }
-    return merged;
+    return mergeManualSessionTitle(merged, local, remote);
   }
 
   return resolveTrueConflict(local, remote, context);

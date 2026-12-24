@@ -255,6 +255,9 @@
 }
 
 .session-item {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
   padding: 11px 12px;
   border-radius: 8px;
   cursor: pointer;
@@ -331,6 +334,11 @@
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.session-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .session-status-indicator {
@@ -707,6 +715,7 @@
   outline-offset: -2px;
 }
 
+.session-title-input,
 .session-folder-name-input {
   flex: 1;
   min-width: 0;
@@ -721,6 +730,20 @@
   font-weight: 600;
 }
 
+.session-title-input {
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
+  font: inherit;
+}
+
+@media (pointer: coarse) {
+  .session-title-input {
+    font-size: 16px;
+  }
+}
+
+.session-title-input:focus,
 .session-folder-name-input:focus {
   outline: 2px solid var(--color-accent-strong);
   outline-offset: -1px;

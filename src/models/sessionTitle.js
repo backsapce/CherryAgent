@@ -7,6 +7,22 @@ const TITLE_LANGUAGES = {
   ja: 'Japanese',
 };
 
+export function withManualSessionTitle(session, title, manualTitleAtMs) {
+  const { autoTitleGeneratedAtMs: _at, autoTitleLocale: _locale, autoTitleLlmProfileId: _profile, ...rest } = session;
+  return { ...rest, title, manualTitleAtMs };
+}
+
+// A later message can advance updatedAtMs without changing the title. Keep
+// the manual title and its timestamp together across concurrent edits.
+export function mergeManualSessionTitle(merged, left, right) {
+  if (left.id == null || left.id !== right.id) return merged;
+  const a = Number.isFinite(left.manualTitleAtMs) ? left.manualTitleAtMs : 0;
+  const b = Number.isFinite(right.manualTitleAtMs) ? right.manualTitleAtMs : 0;
+  if (!a && !b) return merged;
+  const source = a > b || (a === b && left.title > right.title) ? left : right;
+  return withManualSessionTitle(merged, source.title, source.manualTitleAtMs);
+}
+
 export function normalizeAutoTitleConfig(value) {
   const saved = value && typeof value === 'object' ? value : {};
   return {

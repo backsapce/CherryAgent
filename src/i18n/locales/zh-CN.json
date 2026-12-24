@@ -12,6 +12,7 @@
     "sortUpdatedAt": "按更新时间",
     "sortCreatedAt": "按创建时间",
     "newSession": "新会话",
+    "renameSession": "重命名会话",
     "deleteSession": "删除会话",
     "exportDebug": "导出聊天调试",
     "cancelWakeup": "取消已安排的唤醒",

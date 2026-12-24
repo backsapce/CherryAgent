@@ -108,6 +108,7 @@ const SessionItem = ({
   agentBadge,
   running,
   onSelect,
+  onRename,
   onDelete,
   onCancelWakeup,
   onDragStart,
@@ -117,17 +118,70 @@ const SessionItem = ({
   dragging,
 }) => {
   const { t } = useI18n();
+  const [edit, setEdit] = useState(null);
+  const [touchMode, setTouchMode] = useState(false);
+  const pressRef = useRef(null);
+  const inputRef = useRef(null);
   const status = getSessionRunStatus(session, running);
   const statusLabel = status ? t(`message.${status}`) : undefined;
   const openedOutcome = status && status !== 'running' ? session.lastRunOutcome : undefined;
 
+  const cancelPress = useCallback(() => {
+    clearTimeout(pressRef.current?.timer);
+    pressRef.current = null;
+  }, []);
+  useEffect(() => cancelPress, [cancelPress]);
+
+  const startEdit = (touch) => {
+    // Preview titles from the first message can contain newlines, which a
+    // single-line input strips. Compare edits against the displayed value.
+    const title = String(session.title ?? '').replace(/[\r\n]+/g, ' ');
+    setEdit({ title, touch });
+  };
+
+  const startPress = (event) => {
+    cancelPress();
+    if (edit || event.touches.length !== 1 || event.target.closest('button, input')) return;
+    const { clientX, clientY } = event.touches[0];
+    const timer = setTimeout(() => startEdit(true), 500);
+    pressRef.current = { clientX, clientY, timer };
+  };
+
   return (
     <div
       className={`session-item ${active ? 'active' : ''} ${dragging ? 'dragging' : ''}`}
-      draggable
-      onDragStart={onDragStart}
+      draggable={!edit && !touchMode}
+      onPointerDown={(event) => setTouchMode(event.pointerType === 'touch')}
+      onTouchStart={startPress}
+      onTouchMove={(event) => {
+        const start = pressRef.current;
+        if (!start || edit) return;
+        const touch = event.touches[0];
+        if (Math.hypot(touch.clientX - start.clientX, touch.clientY - start.clientY) > 10) cancelPress();
+      }}
+      onTouchCancel={() => {
+        if (pressRef.current) setEdit(null);
+        cancelPress();
+      }}
+      onTouchEnd={(event) => {
+        if (pressRef.current && edit) {
+          // Consume the tap and focus during the user gesture for the iOS keyboard.
+          event.preventDefault();
+          inputRef.current?.focus();
+        }
+        cancelPress();
+      }}
+      onContextMenu={(event) => {
+        if (pressRef.current) event.preventDefault();
+      }}
+      onDragStart={edit ? undefined : onDragStart}
       onDragEnd={onDragEnd}
-      onClick={() => onSelect(session.id, openedOutcome)}
+      onClick={(event) => {
+        if (!edit && event.detail < 2) onSelect(session.id, openedOutcome);
+      }}
+      onDoubleClick={(event) => {
+        if (!edit && !event.target.closest('button, input')) startEdit(false);
+      }}
     >
       <div className="session-item-row">
         <div className="session-item-title">
@@ -146,8 +200,34 @@ const SessionItem = ({
               onCancelWakeup={onCancelWakeup}
             />
           )}
-          {session.title}
-          {agentBadge && <span className="session-agent-badge">{agentBadge}</span>}
+          {/* Keep the original touch target mounted until touchend bubbles. */}
+          <span hidden={!!edit} className="session-title-text" title={session.title}>{session.title}</span>
+          {agentBadge && <span hidden={!!edit} className="session-agent-badge">{agentBadge}</span>}
+          {edit && (
+            <input
+              ref={inputRef}
+              className="session-title-input"
+              type="text"
+              aria-label={t('session.renameSession')}
+              defaultValue={edit.title}
+              autoFocus={!edit.touch}
+              enterKeyHint="done"
+              onFocus={(event) => event.currentTarget.select()}
+              onBlur={(event) => {
+                const title = event.currentTarget.value.trim();
+                setEdit(null);
+                if (title && title !== edit.title.trim()) onRename(session.id, title);
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter' || event.key === 'Escape') {
+                  event.preventDefault();
+                  if (event.key === 'Escape') event.currentTarget.value = '';
+                  event.currentTarget.blur();
+                }
+              }}
+            />
+          )}
         </div>
         <button
           className="session-item-menu"
@@ -332,6 +412,7 @@ const SessionList = ({
   activeSessionId,
   onSelectSession,
   onNewSession,
+  onRenameSession,
   onDeleteSession,
   onCancelWakeup,
   onExportDebug,
@@ -741,6 +822,7 @@ const SessionList = ({
                           })()}
                           running={runningSessionIds.has(session.id)}
                           onSelect={onSelectSession}
+                          onRename={onRenameSession}
                           onDelete={onDeleteSession}
                           onCancelWakeup={onCancelWakeup}
                           onDragStart={(event) => handleSessionDragStart(event, session)}

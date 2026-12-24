@@ -12,6 +12,7 @@
     "sortUpdatedAt": "Updated time",
     "sortCreatedAt": "Created time",
     "newSession": "New Session",
+    "renameSession": "Rename session",
     "deleteSession": "Delete session",
     "exportDebug": "Export chat debug",
     "cancelWakeup": "Cancel scheduled wake-up",

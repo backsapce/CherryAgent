@@ -361,3 +361,14 @@ test('creation sorting recovers legacy timestamps from session ids, ignoring lat
   assert.deepEqual(sortSessions([older, unknown, newer], 'createdAt'), [newer, older, unknown]);
   assert.deepEqual(sortSessions([], 'createdAt'), []);
 });
+
+test('a manual rename survives a concurrent auto title and retains the newer messages', () => {
+  const base = session('chat', 100);
+  const local = { id: 'chat', title: 'My title', manualTitleAtMs: 150, updatedAtMs: 100 };
+  const remote = { ...session('chat', 200, 'reply'), title: 'AI title', autoTitleGeneratedAtMs: 200 };
+  const { sessions: [merged] } = reconcileStoredSessions([remote], [local], [base]);
+  assert.equal(merged.title, 'My title');
+  assert.equal(merged.manualTitleAtMs, 150);
+  assert.equal(merged.autoTitleGeneratedAtMs, undefined);
+  assert.deepEqual(merged.messages, remote.messages);
+});

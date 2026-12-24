@@ -40,6 +40,7 @@ import {
   cleanGeneratedSessionTitle,
   normalizeAutoTitleConfig,
   selectAutoTitleProfileId,
+  withManualSessionTitle,
 } from './models/sessionTitle';
 import { editUserMessageAndDiscardFollowing } from './messageHistory';
 import {
@@ -1087,6 +1088,16 @@ function App() {
     }
   }, [persistSessionFolders]);
 
+  const handleRenameSession = useCallback((sessionId, title) => {
+    titleGenerationControllersRef.current.get(sessionId)?.abort();
+    // Keep the last activity time (and the row position) unchanged on rename.
+    const renamedAt = Date.now();
+    setSessions((prev) => prev.map((session) => session.id === sessionId
+      ? withManualSessionTitle(session, title, renamedAt)
+      : session
+    ));
+  }, []);
+
   // Drop a session into a folder (or back into the implicit default folder).
   // Touching the session timestamps keeps the folder assignment on the winning
   // side of the timestamp-based session merge.
@@ -1482,7 +1493,7 @@ function App() {
 
     const settings = normalizeAutoTitleConfig(config.get('general.autoTitle'));
     const currentSession = sessionsRef.current.find((session) => session.id === sessionId);
-    if (!settings.enabled || !currentSession || currentSession.autoTitleGeneratedAtMs) return;
+    if (!settings.enabled || !currentSession || currentSession.manualTitleAtMs || currentSession.autoTitleGeneratedAtMs) return;
     if (titleGenerationControllersRef.current.has(sessionId)) return;
 
     const profileId = selectAutoTitleProfileId(llm.getProfiles(), settings.llmProfileId);
@@ -1520,7 +1531,7 @@ function App() {
       if (!title) return;
 
       setSessions((prev) => prev.map((session) => {
-        if (session.id !== sessionId || session.autoTitleGeneratedAtMs) return session;
+        if (session.id !== sessionId || session.manualTitleAtMs || session.autoTitleGeneratedAtMs) return session;
         const currentFirstUser = session.messages?.find((message) => message.role === 'user');
         const currentFirstUserKey = currentFirstUser
           ? `${currentFirstUser.id || ''}\n${String(currentFirstUser.content || '')}`
@@ -2700,7 +2711,7 @@ function App() {
         if (session.id !== sessionId) return session;
         const next = {
           ...session,
-          title: (session.messages || []).length === 0
+          title: !session.manualTitleAtMs && (session.messages || []).length === 0
             ? previewText.slice(0, 30) + (previewText.length > 30 ? '...' : '')
             : session.title,
           lastMessage: previewText,
@@ -2918,12 +2929,12 @@ function App() {
         if (c.id !== sessionId) return c;
         const next = {
           ...c,
-          title: messageIndex === 0 ? text.slice(0, 30) + (text.length > 30 ? '...' : '') : c.title,
           lastMessage: text,
           ...sessionTimeFields(),
           messages: trimmedMessages,
         };
-        if (messageIndex === 0) {
+        if (messageIndex === 0 && !c.manualTitleAtMs) {
+          next.title = text.slice(0, 30) + (text.length > 30 ? '...' : '');
           delete next.autoTitleGeneratedAtMs;
           delete next.autoTitleLocale;
           delete next.autoTitleLlmProfileId;
@@ -3228,6 +3239,7 @@ function App() {
         activeSessionId={activeSessionId}
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
+        onRenameSession={handleRenameSession}
         onDeleteSession={handleDeleteSession}
         onCancelWakeup={handleCancelWakeup}
         onExportDebug={handleExportDebug}

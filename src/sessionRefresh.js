@@ -1,3 +1,5 @@
+import { mergeManualSessionTitle } from './models/sessionTitle.js';
+
 function timestampFromGeneratedId(id) {
   const value = parseInt(String(id || '').slice(0, 8), 36);
   const min = new Date('2000-01-01T00:00:00Z').getTime();
@@ -244,12 +246,13 @@ function mergeSessionThreeWay(baseline, local, remote, bodyChanged) {
     if (!localAt || !remoteAt || localAt === remoteAt) return null;
     return localAt > remoteAt ? 'local' : 'remote';
   })();
-  const metadata = mergeValueThreeWay(
+  const merged = mergeValueThreeWay(
     sessionMetadataOnly(baseline),
     sessionMetadataOnly(local),
     sessionMetadataOnly(remote),
     conflictPreference
   );
+  const metadata = mergeManualSessionTitle(merged, local, remote);
   // Missing bodies are unknown, not empty. Never synthesize message deletions
   // from a metadata-only local or remote record.
   if (!bodyChanged) return Array.isArray(remote.messages) ? { ...metadata, messages: remote.messages } : metadata;

@@ -12,6 +12,7 @@
     "sortUpdatedAt": "更新日時順",
     "sortCreatedAt": "作成日時順",
     "newSession": "新しいセッション",
+    "renameSession": "セッション名を変更",
     "deleteSession": "セッションを削除",
     "exportDebug": "チャットデバッグをエクスポート",
     "cancelWakeup": "予約済みのウェイクアップをキャンセル",

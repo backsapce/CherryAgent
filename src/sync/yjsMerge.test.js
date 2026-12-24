@@ -542,3 +542,20 @@ test('three-way merge represents a top-level deletion as undefined', () => {
   assert.equal(mergeStructuredThreeWay(base, undefined, base), undefined);
   assert.equal(mergeStructuredThreeWay(base, base, undefined), undefined);
 });
+
+test('session title sync uses the latest rename independently of message activity', () => {
+  const base = { id: 'chat', title: 'Initial', updatedAtMs: 100 };
+  const renamed = { ...base, title: 'Custom', manualTitleAtMs: 250 };
+  for (const other of [
+    { title: 'Generated', autoTitleGeneratedAtMs: 300 },
+    { title: 'Older rename', manualTitleAtMs: 120 },
+  ]) {
+    const active = { ...base, ...other, lastMessage: 'latest', updatedAtMs: 300 };
+    const expected = [{ ...renamed, lastMessage: 'latest', updatedAtMs: 300 }];
+    for (const [left, right] of [[active, renamed], [renamed, active]]) {
+      assert.deepEqual(mergeStructuredThreeWay([base], [left], [right]), expected);
+      const updates = [[left], [right]].map((items) => createStructuredUpdate(items));
+      assert.deepEqual(mergeStructuredUpdates(updates).data, expected);
+    }
+  }
+});
