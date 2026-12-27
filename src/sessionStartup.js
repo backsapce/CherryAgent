@@ -1,7 +1,7 @@
 import {
   cloudRecoveryBodies, loadSessionMessages, loadSessionMetadata, readSessionRecoveryJournal,
 } from './vfs/opfs.js';
-import { immutableSessionData, reconcileSessionRecoveryJournal, sortSessions } from './sessionRefresh.js';
+import { immutableSessionData, reconcileSessionRecoveryJournal, recoveryBodyIds, sortSessions } from './sessionRefresh.js';
 import { APP_VERSION } from './utils/updateCheck.js';
 
 export async function loadStoredSessionBodies(ids, bodies = new Map()) {
@@ -61,9 +61,9 @@ export async function loadStartupSessions() {
         console.warn('Ignoring invalid session recovery journal:', error);
       }
       stage = 'bodies';
-      const ids = new Set(journal?.sessions.filter(({ messages }) => messages).map(({ id }) => id));
+      const ids = recoveryBodyIds(journal);
       const bodies = await cloudRecoveryBodies(journal);
-      const unread = saved.map(({ id }) => id).filter((id) => ids.has(id) && !bodies.has(id));
+      const unread = saved.map(({ id }) => id).filter((id) => ids.has(String(id)) && !bodies.has(id));
       await loadStoredSessionBodies(unread, bodies);
       stage = 'merge';
       const baseline = withStoredSessionBodies(saved, bodies);

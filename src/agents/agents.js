@@ -282,11 +282,11 @@ export async function getWorkspaceDir(agentId) {
  * @param {string} name
  * @returns {string}
  */
-function defaultAgentsMd(agentId, name) {
+function defaultAgentsMd(agentId, name, created = new Date().toISOString()) {
   return `---
 name: ${name}
 id: ${agentId}
-created: ${new Date().toISOString()}
+created: ${created}
 ---
 
 # Agent: ${name}
@@ -314,6 +314,13 @@ If a sandbox is selected, it is a separate runtime filesystem used by shell comm
 
 Maintain notes about the user and your work in memory files. Use memory tools to persist important context across sessions.
 `;
+}
+
+// Older clients could generate an identity after restoring config but before
+// the first workspace pull. Only the creation timestamp varies in a template.
+export function isDefaultAgentIdentity(agentId, name, text) {
+  const created = /^created: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/m.exec(text)?.[1];
+  return Boolean(created && text === defaultAgentsMd(agentId, name || agentId, created));
 }
 
 async function ensureWorkspaceDirectories(agentId) {

@@ -2015,7 +2015,8 @@ test('concurrent raw edits preserve both versions without overwriting the remote
     backend.setJson(manifestKey, advanced);
 
     const result = await syncNow(SYNC_CONFIG);
-    assert.ok(result.pulled.conflicts >= 1);
+    assert.equal(result.pulled.conflicts, 1);
+    assert.deepEqual(result.pulled.conflictReasons, { localCopyPreserved: 1 });
     assert.equal(await readPathText(path), 'remote edit');
     assert.equal(backend.json(manifestKey).files[path].hash, remoteEntry.hash);
     const conflictPath = Object.keys(backend.json(manifestKey).files)
@@ -2267,7 +2268,8 @@ test('a newer local child survives a remote directory tombstone', async () => {
     };
     backend.setJson(manifestKey, manifest);
 
-    await syncNow(SYNC_CONFIG);
+    const result = await syncNow(SYNC_CONFIG);
+    assert.deepEqual(result.pulled.conflictReasons, { deleteVsEdit: 1 });
     assert.equal(await readPathText('files/dir/note.md'), 'new local edit');
     assert.equal(await pathMissing('files/dir/deleted-sibling.md'), true);
     assert.equal(backend.json(manifestKey).files['files/dir'], undefined);
@@ -3584,5 +3586,208 @@ test('startup preserves the journal across a failed cloud read and reconciles on
     assert.deepEqual(recovered.baseline[0].messages.map(m => m.id), ['initial', 'remote']);
     assert.deepEqual(recovered.sessions[0].messages.map(m => m.id).sort(), ['draft', 'initial', 'remote']);
     assert.equal(await readPathText('.sync/session-recovery.json'), journal);
+  } finally { restore(); }
+});
+
+test('a deleted directory masks older child records on every device without recurring conflicts', async (t) => {
+  for (const settings of [SYNC_CONFIG, OSS_SYNC_CONFIG]) {
+    await t.test(settings.providerPreset, async () => {
+      const backend = new MemoryBackend();
+      const restore = installBackend(backend);
+      const folder = 'files/removed';
+      const child = `${folder}/sub/note.md`;
+      try {
+        const writer = useMemoryOpfs();
+        await writePathText(child, 'first', { internal: true });
+        await syncNow(settings);
+        // The child now has a higher revision than the eventual deletion
+        // marker on the directory. These revisions are per path.
+        await writePathText(child, 'second', { internal: true });
+        await syncNow(settings);
+        const reader = useMemoryOpfs();
+        await syncNow(settings);
+        assert.equal(await readPathText(child), 'second');
+        useMemoryOpfs(writer);
+        await deletePath(folder, { internal: true });
+        await __syncInternals.rememberDeletedPaths([folder], settings);
+        await syncNow(settings);
+        const checkRepeatedSync = async () => {
+          backend.resetRequests();
+          for (let round = 0; round < 3; round++) {
+            const { pulled, pushed } = await syncNow(settings);
+            assert.equal(pulled.conflicts, 0, `pull on round ${round}`);
+            assert.equal(pushed.conflicts, 0, `push on round ${round}`);
+            assert.equal(await pathMissing(child), true);
+            const state = JSON.parse(await readPathText('.sync/state.json'));
+            assert.equal(state.files[folder].remoteDeleted, true);
+            assert.equal(state.files[child].remoteDeleted, true);
+          }
+          assert.equal(backend.count('putJson'), 0);
+          assert.equal(backend.countPayloadPuts(), 0);
+        };
+        useMemoryOpfs(reader);
+        await checkRepeatedSync();
+        useMemoryOpfs();
+        await checkRepeatedSync();
+        useMemoryOpfs(reader);
+        await writePathText(child, 'restored', { internal: true });
+        await syncNow(settings);
+        useMemoryOpfs(writer);
+        await syncNow(settings);
+        assert.equal(await readPathText(child), 'restored');
+      } finally { restore(); }
+    });
+  }
+});
+
+test('startup skips stale cloud reads for a checkpoint with only metadata edits', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const settings = { ...OSS_SYNC_CONFIG, enabled: true, sessionArchive: { enabled: true, days: 0 } };
+  const record = { id: 'meta', updatedAtMs: 10, messages: [{ id: 'one', content: 'hello' }] };
+  try {
+    const first = useMemoryOpfs();
+    await config.init();
+    await config.set('sync', settings);
+    await saveSessions([record]);
+    await syncNow(settings);
+    const second = useMemoryOpfs();
+    await pullSync(settings);
+    await config.init();
+    const messages = await loadSessionMessages(record.id, { immutable: true });
+    const baseline = immutableSessionData([{ ...record, messages }]);
+    await writeSessionRecoveryJournal({
+      baseline,
+      sessions: [{ ...record, folderId: 'work', messages: [{ content: 'hello', id: 'one' }] }],
+    });
+    useMemoryOpfs(first);
+    const latest = [...messages, { id: 'two', content: 'remote update' }];
+    await saveSessions([{ ...record, updatedAtMs: 20, messages: latest }], baseline);
+    await syncNow(settings);
+    useMemoryOpfs(second);
+    await pullSync(settings);
+    const getBytes = store.getBytes;
+    store.getBytes = () => { throw new Error('offline'); };
+    const result = await loadStartupSessions();
+    assert.equal(result.sessions[0].folderId, 'work');
+    assert.equal(result.sessions[0].messages, undefined);
+    assert.equal(result.baseline[0].messages, undefined);
+    await saveSessions(result.sessions, result.baseline);
+    store.getBytes = getBytes;
+    assert.deepEqual(await loadSessionMessages(record.id), latest);
+  } finally { restore(); }
+});
+
+test('first pull distinguishes old generated identities from local instructions and tracked resets', async () => {
+  const backend = new MemoryBackend();
+  const restore = installBackend(backend);
+  const sync = { ...OSS_SYNC_CONFIG, enabled: true };
+  const id = 'agent-example';
+  const path = `workspace/${id}/AGENTS.md`;
+  const agents = [{ id, name: 'Example' }];
+  try {
+    const first = useMemoryOpfs();
+    await config.init();
+    await config.set('agentsList', agents);
+    await writePathText(path, 'Custom cloud instructions', { internal: true });
+    await syncNow(sync);
+
+    const second = useMemoryOpfs();
+    await config.init();
+    await config.set('agentsList', agents);
+    await ensureDefaultAgent(); // A template generated before enabling sync.
+    const template = await readPathText(path);
+    await config.set('sync', sync);
+    const initial = await syncNow(sync);
+    assert.equal(initial.pulled.conflicts, 0);
+    assert.equal(initial.pulled.conflictReasons, undefined);
+    assert.equal(await readPathText(path), 'Custom cloud instructions');
+    assert.equal((await loadFiles('files/Sync Conflicts')).length, 0);
+    assert.equal((await syncNow(sync)).pulled.conflicts, 0);
+
+    useMemoryOpfs(first);
+    await writePathText(path, 'New cloud instructions', { internal: true });
+    await syncNow(sync);
+    useMemoryOpfs(second);
+    await writePathText(path, template, { internal: true });
+    const edited = await syncNow(sync);
+    assert.equal(edited.pulled.conflicts, 1, 'a tracked reset is an edit');
+    assert.equal(await readPathText(path), 'New cloud instructions');
+
+    useMemoryOpfs();
+    await config.init();
+    await config.set('agentsList', agents);
+    const local = `${template}My own rule\n`;
+    await writePathText(path, local, { internal: true });
+    assert.equal((await syncNow(sync)).pulled.conflicts, 1);
+    const backups = await loadFiles('files/Sync Conflicts');
+    const contents = await Promise.all(backups.map(({ name }) => readPathText(`files/Sync Conflicts/${name}`)));
+    assert.deepEqual(contents.sort(), [template, local].sort());
+  } finally { restore(); }
+});
+
+test('a remote edit reverted to the shared bytes does not displace an offline raw edit', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const path = 'workspace/agent-editor/AGENTS.md';
+  try {
+    const first = useMemoryOpfs();
+    await writePathText(path, 'original', { internal: true });
+    await syncNow(OSS_SYNC_CONFIG);
+    const second = useMemoryOpfs();
+    await syncNow(OSS_SYNC_CONFIG);
+    await writePathText(path, 'my edit', { internal: true });
+    useMemoryOpfs(first);
+    for (const text of ['another edit', 'original']) {
+      await writePathText(path, text, { internal: true });
+      await syncNow(OSS_SYNC_CONFIG);
+    }
+    useMemoryOpfs(second);
+    assert.equal((await pullSync(OSS_SYNC_CONFIG)).conflicts, 0);
+    assert.equal(await readPathText(path), 'my edit');
+    const { pulled, pushed } = await syncNow(OSS_SYNC_CONFIG);
+    assert.equal(pulled.conflicts + pushed.conflicts, 0);
+    assert.equal(pushed.uploaded, 1);
+    useMemoryOpfs(first);
+    await syncNow(OSS_SYNC_CONFIG);
+    assert.equal(await readPathText(path), 'my edit');
+  } finally { restore(); }
+});
+
+test('an OSS directory deletion also masks previously cloud-only session chunks', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const settings = { ...OSS_SYNC_CONFIG, enabled: true, sessionArchive: { enabled: true, days: 0 } };
+  const folder = 'sessions/archived';
+  const chunk = `${folder}/c0000.json.gz`;
+  try {
+    const writer = useMemoryOpfs();
+    await config.init();
+    await config.set('sync', settings);
+    const messages = Array.from({ length: 208 }, (_, i) => ({ id: String(i), content: String(i) }));
+    for (const text of ['first', 'second']) {
+      messages[0].content = text;
+      await saveSessions([{ id: 'archived', messages }]);
+      await syncNow(settings);
+    }
+    const reader = useMemoryOpfs();
+    await pullSync(settings);
+    const before = JSON.parse(await readPathText('.sync/state.json')).files[chunk];
+    assert.ok(before.cloud);
+    assert.equal(before.remoteRevision, 2);
+    useMemoryOpfs(writer);
+    await __syncInternals.rememberDeletedPaths([folder], settings);
+    await syncNow(settings);
+    useMemoryOpfs(reader);
+    store.resetRequests();
+    for (let round = 0; round < 3; round++) {
+      const { pulled, pushed } = await syncNow(settings);
+      assert.equal(pulled.conflicts + pushed.conflicts, 0);
+      const after = JSON.parse(await readPathText('.sync/state.json')).files[chunk];
+      assert.equal(after.remoteDeleted, true);
+      assert.equal(after.cloud, undefined);
+    }
+    assert.equal(store.count('getBytes', before.cloud.objectKey), 0);
+    assert.equal(store.count('putJson'), 0);
   } finally { restore(); }
 });

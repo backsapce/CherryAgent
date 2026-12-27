@@ -385,6 +385,21 @@ export function reconcileStoredSessions(savedSessions, currentSessions, persiste
   };
 }
 
+// A checkpoint taken during sync can contain every open conversation. Only
+// actual message edits need a durable body for the three-way merge. Leave
+// unchanged bodies lazy, especially when their cloud versions have advanced.
+export function recoveryBodyIds(journal) {
+  const baseline = sessionsById(journal?.baseline);
+  const ids = new Set();
+  for (const { id, messages } of journal?.sessions || []) {
+    const key = String(id);
+    if (Array.isArray(messages) && sessionDataChanged(messages, baseline.get(key)?.messages)) {
+      ids.add(key);
+    }
+  }
+  return ids;
+}
+
 /**
  * Replay a crash journal without letting an old checkpoint roll back a session
  * that was durably created after the journal's baseline was captured. Session

@@ -1,4 +1,5 @@
 import config from '../config/config.js';
+import { isDefaultAgentIdentity } from '../agents/agents.js';
 import { cloudSessionId, normalizeSessionArchive, notifyCloudFilesChanged, sessionArchivePolicy } from './sessionCloud.js';
 import { randomId } from '../utils/misc.js';
 import {
@@ -181,6 +182,15 @@ export function subscribeSyncStatus(listener) {
   statusListeners.add(listener);
   listener(getSyncStatus());
   return () => statusListeners.delete(listener);
+}
+
+// Manual sync already displays the result. Distinguish backed-up edits
+// from races that simply deferred work without logging private file names.
+function recordConflict(stats, reason, count = 1) {
+  if (!count) return;
+  stats.conflicts += count;
+  stats.conflictReasons ??= {};
+  stats.conflictReasons[reason] = (stats.conflictReasons[reason] || 0) + count;
 }
 
 function statsChangedLocal(stats) {
@@ -1466,6 +1476,26 @@ function safeConflictBasename(value) {
       : character;
   }
   return result || 'file';
+}
+
+// Never discard a tracked edit, even if the user reset it to the template.
+// The caller still verifies the remote object and rechecks the local hash
+// immediately before applying it.
+async function isUntrackedIdentityTemplate(path, localEntry, previous) {
+  if (previous || localEntry.size > 8192) return false;
+  const id = /^workspace\/([^/]+)\/AGENTS\.md$/.exec(path)?.[1];
+  if (!id) return false;
+  const agents = config.get('agentsList');
+  const agent = Array.isArray(agents) && agents.find((item) => item?.id === id);
+  if (!agent) return false;
+  const bytes = await localEntry.blob.arrayBuffer();
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return false;
+  }
+  return isDefaultAgentIdentity(id, agent.name, text);
 }
 
 async function rawConflictPath(path, localEntry, remoteEntry) {
@@ -3946,6 +3976,10 @@ async function pullInternal(syncConfig, runtime = {}) {
   runtime.rawConflictPaths = rawConflictPaths;
   const cacheablePayloadKeys = duplicateRemotePayloadKeys(manifest, syncConfig);
   const eligible = await pullArchivePolicy(syncConfig, backend, manifest, local, payloadReadCache, cacheablePayloadKeys);
+  // Conditional manifests replace the entire snapshot under ETag CAS. If
+  // a previously acknowledged deletion disappears, another device restored
+  // the path. A legacy mirror alone cannot establish that ordering.
+  const authoritative = remote.hasCausalAuthority || (remote.mode !== 'sharded' && remote.exists);
   const restorePaths = new Set(
     Object.entries(manifest.files || {})
       .filter(([, entry]) => entry?.restored)
@@ -3962,7 +3996,7 @@ async function pullInternal(syncConfig, runtime = {}) {
     const hasRestoreAncestor = restoredPathCandidates(path).some((candidate) => (
       restorePaths.has(candidate)
     ));
-    if (remote.hasCausalAuthority || hasRestoreAncestor) {
+    if (authoritative || hasRestoreAncestor) {
       delete state.files[path];
     }
   }
@@ -3998,7 +4032,7 @@ async function pullInternal(syncConfig, runtime = {}) {
     syncConfig
   );
   stats.deleted += namespaceRepair.removed;
-  stats.conflicts += namespaceRepair.remoteRemoved;
+  recordConflict(stats, 'pathType', namespaceRepair.remoteRemoved);
   if (namespaceRepair.remoteRemoved > 0) remote.needsConsolidation = true;
   // Probe the structured bases for every unchanged structured file up front
   // and in parallel. Doing this one file at a time inside the manifest loop
@@ -4042,7 +4076,7 @@ async function pullInternal(syncConfig, runtime = {}) {
         localEntry = await currentLocalEntry(path);
         if (localEntry) local.set(path, localEntry);
       }
-      stats.conflicts += 1;
+      recordConflict(stats, 'deleteVsEdit');
       handledRemoteDeletions.add(path);
       protectedRemoteDeletionPaths.add(deletion.path);
       continue;
@@ -4050,7 +4084,7 @@ async function pullInternal(syncConfig, runtime = {}) {
     if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
       localEntry = await currentLocalEntry(path);
       if (localEntry) local.set(path, localEntry);
-      stats.conflicts += 1;
+      recordConflict(stats, 'changedDuringSync');
       handledRemoteDeletions.add(path);
       protectedRemoteDeletionPaths.add(deletion.path);
       continue;
@@ -4058,7 +4092,7 @@ async function pullInternal(syncConfig, runtime = {}) {
     if (!(await deletePathNonRecursive(path, { internal: true }))) {
       const current = await currentLocalEntry(path);
       if (current) local.set(path, current);
-      stats.conflicts += 1;
+      recordConflict(stats, 'changedDuringSync');
       handledRemoteDeletions.add(path);
       protectedRemoteDeletionPaths.add(deletion.path);
       continue;
@@ -4083,17 +4117,21 @@ async function pullInternal(syncConfig, runtime = {}) {
     let localEntry = local.get(path);
     const previous = state.files[path];
 
+    // A directory deletion leaves the children's previous manifest entries
+    // in place. Revisions only order versions of the same path. Comparing a
+    // stale child to the parent's deletion would undo it on every pull.
+    const deletedParent = !entry.deleted && findDeletedAncestor(manifest.files, path);
     const localDeletion = locallyDeletedPaths.has(path)
       ? { path, entry: state.files[path] }
       : findDeletedAncestor(state.files, path);
-    if (localDeletion) {
+    if (localDeletion && !deletedParent) {
       const remoteWins = !entry.deleted
         && !isSessionMessagesPath(path)
         && compareEntryVersions(entry, localDeletion.entry) > 0;
       if (remoteWins) {
         clearDeletedPathCandidates(state.files, path);
         locallyDeletedPaths.delete(path);
-        stats.conflicts += 1;
+        recordConflict(stats, 'deleteVsEdit');
       } else {
       if (!localEntry) localEntry = await resolveLocalEntry(local, path, state.files);
       if (localEntry) {
@@ -4102,7 +4140,7 @@ async function pullInternal(syncConfig, runtime = {}) {
           if (current) local.set(path, current);
           clearDeletedPathCandidates(state.files, path);
           locallyDeletedPaths.delete(path);
-          stats.conflicts += 1;
+          recordConflict(stats, 'changedDuringSync');
           continue;
         }
         if (!(await deletePathNonRecursive(path, { internal: true }))) {
@@ -4110,7 +4148,7 @@ async function pullInternal(syncConfig, runtime = {}) {
           if (current) local.set(path, current);
           clearDeletedPathCandidates(state.files, path);
           locallyDeletedPaths.delete(path);
-          stats.conflicts += 1;
+          recordConflict(stats, 'changedDuringSync');
           continue;
         }
         await deleteStructuredBase(path, syncConfig);
@@ -4134,19 +4172,19 @@ async function pullInternal(syncConfig, runtime = {}) {
       }
     }
 
-    const remoteDeletion = entry.deleted ? { path, entry } : findDeletedAncestor(manifest.files, path);
+    const remoteDeletion = entry.deleted ? { path, entry } : deletedParent;
     if (remoteDeletion) {
       if (!localEntry) localEntry = await resolveLocalEntry(local, path, state.files);
       const localWins = localChangedSinceState(localEntry, previous)
         && !isSessionMessagesPath(path);
       if (localWins) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'deleteVsEdit');
         protectedRemoteDeletionPaths.add(remoteDeletion.path);
       } else {
         if (localEntry && !(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
           const current = await currentLocalEntry(path);
           if (current) local.set(path, current);
-          stats.conflicts += 1;
+          recordConflict(stats, 'changedDuringSync');
           protectedRemoteDeletionPaths.add(remoteDeletion.path);
           continue;
         }
@@ -4154,7 +4192,7 @@ async function pullInternal(syncConfig, runtime = {}) {
           if (!(await deletePathNonRecursive(path, { internal: true }))) {
             const current = await currentLocalEntry(path);
             if (current) local.set(path, current);
-            stats.conflicts += 1;
+            recordConflict(stats, 'changedDuringSync');
             protectedRemoteDeletionPaths.add(remoteDeletion.path);
             continue;
           }
@@ -4184,7 +4222,13 @@ async function pullInternal(syncConfig, runtime = {}) {
     }
     localEntry = await resolveLocalEntry(local, path, state.files);
     const localDirty = localChangedSinceState(localEntry, previous);
-    const remoteNewer = !localEntry || remoteEntryChanged(entry, previous);
+    // Raw files have no mergeable metadata. A newer revision with the same
+    // bytes as our common base (e.g. edit then revert) is not a competing
+    // edit. Keep the dirty local hash pending for the next push.
+    const rawBaseUnchanged = !entry.structured && !previous?.deleted && localDirty
+      && entry.hashType === 'content' && entry.hash && entry.hash === previous?.remoteHash
+      && entry.hash === previous.hash;
+    const remoteNewer = !localEntry || (!rawBaseUnchanged && remoteEntryChanged(entry, previous));
 
     if (
       localEntry
@@ -4229,9 +4273,11 @@ async function pullInternal(syncConfig, runtime = {}) {
       continue;
     }
 
-    if (!entry.structured && localDirty) {
+    const generatedIdentity = !entry.structured && localDirty && entry.hash && entry.size > 0
+      && await isUntrackedIdentityTemplate(path, localEntry, previous);
+    if (!entry.structured && localDirty && !generatedIdentity) {
       if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'changedDuringSync');
         rawConflictPaths.add(path);
         continue;
       }
@@ -4246,7 +4292,7 @@ async function pullInternal(syncConfig, runtime = {}) {
       const conflictEntry = existingConflict || await currentLocalEntry(conflictPath);
       if (!conflictEntry) throw new Error(`Failed to preserve local sync conflict: ${path}`);
       local.set(conflictPath, conflictEntry);
-      stats.conflicts += 1;
+      recordConflict(stats, 'localCopyPreserved');
       rawConflictPaths.add(path);
     }
 
@@ -4325,7 +4371,7 @@ async function pullInternal(syncConfig, runtime = {}) {
       continue;
     }
     if (result.conflict) {
-      stats.conflicts += 1;
+      recordConflict(stats, 'changedDuringSync');
       continue;
     }
     rawConflictPaths.delete(path);
@@ -4473,7 +4519,7 @@ async function pushInternal(syncConfig, runtime = {}) {
   );
   if (localNamespaceReplacements > 0) {
     manifestDirty = true;
-    stats.conflicts += localNamespaceReplacements;
+    recordConflict(stats, 'pathType', localNamespaceReplacements);
   }
 
   if (restoreLocalChangedPathsOverDeletedAncestors(state.files, manifest.files, local, {
@@ -4555,7 +4601,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       throw new Error(`Sync file exceeds the 512 MiB safety limit: ${path}`);
     }
     if (runtime.rawConflictPaths?.has(path)) {
-      stats.conflicts += 1;
+      recordConflict(stats, 'changedDuringSync');
       return;
     }
     let previous = state.files[path];
@@ -4565,7 +4611,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       : findDeletedAncestor(state.files, path);
     if (localDeletion) {
       if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'changedDuringSync');
         return;
       }
       if (!(await deletePathNonRecursive(path, { internal: true }))) {
@@ -4598,7 +4644,7 @@ async function pushInternal(syncConfig, runtime = {}) {
         && !isSessionMessagesPath(path);
       if (!localWins) {
         if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
-          stats.conflicts += 1;
+          recordConflict(stats, 'changedDuringSync');
           return;
         }
         if (!(await deletePathNonRecursive(path, { internal: true }))) {
@@ -4610,7 +4656,7 @@ async function pushInternal(syncConfig, runtime = {}) {
         return;
       }
       if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'changedDuringSync');
         return;
       }
       const restoredEntries = restoredVersions.get(path) || [];
@@ -4633,7 +4679,7 @@ async function pushInternal(syncConfig, runtime = {}) {
     const agentId = agentIdFromWorkspacePath(path);
     if (deletedAgentIds.has(agentId) && isAgentWorkspacePath(path)) {
       if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'changedDuringSync');
         return;
       }
       if (!(await deletePathNonRecursive(path, { internal: true }))) {
@@ -4788,7 +4834,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       }
 
       if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'changedDuringSync');
         return;
       }
       if (localText !== finalContent) {
@@ -4869,7 +4915,7 @@ async function pushInternal(syncConfig, runtime = {}) {
         : null;
       objectKeyValue = reusableObjectKey || objectKey(syncConfig, objectPath(path, contentHash));
       if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
-        stats.conflicts += 1;
+        recordConflict(stats, 'changedDuringSync');
         return;
       }
       remoteContentCurrent = remoteEntry?.hash === contentHash && remoteEntry?.objectKey === objectKeyValue;
