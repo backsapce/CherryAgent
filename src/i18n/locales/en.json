@@ -6,6 +6,22 @@
     "sendHint": "Send a message to get started",
     "image": "[Image]"
   },
+  "startup": {
+    "paused": "Startup paused",
+    "cloud": "Could not read cloud data for session recovery. Check your connection and cloud storage permissions, then retry.",
+    "storage": "Browser storage is temporarily unavailable. Please retry.",
+    "config": "Could not load configuration. Check storage permissions and config.yaml.",
+    "index": "Could not load the session index. Check local storage and session.json.",
+    "journal": "Could not read the session recovery journal. Please retry.",
+    "bodies": "Could not read the messages needed for session recovery.",
+    "merge": "Could not reconcile saved sessions with the recovery journal.",
+    "protected": "Saving and sync are paused. Retry before making changes. Keep your local data and protect recovery backups, which can contain API keys and private data.",
+    "preview": "View {count} local session titles (read only)",
+    "export": "Export recovery backup",
+    "exporting": "Exporting…",
+    "reset": "Factory reset",
+    "resetting": "Resetting…"
+  },
   "session": {
     "menu": "Session menu",
     "sort": "Sort",
@@ -258,6 +274,7 @@
     "importDesc": "Restore sessions and config from a previously exported zip file. This will overwrite existing data.",
     "importing": "Importing...",
     "import": "Import",
+    "exportTooLarge": "Backup exported, but it exceeds the import limits. Keep your local data and avoid resetting.",
     "exportSuccess": "Export completed successfully.",
     "exportFailed": "Export failed: {error}",
     "importSuccess": "Import completed. Please reload the page to apply changes.",

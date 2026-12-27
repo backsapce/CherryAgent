@@ -115,12 +115,21 @@ export function generateAgentId() {
 export async function ensureDefaultAgent() {
   while (!config.initialized) await new Promise((r) => setTimeout(r, 50));
 
-  const agents = (config.get('agentsList') || []).map(normalizeAgent);
+  const agents = config.get('agentsList') || [];
   if (agents.length > 0) {
-    // Agent already exists — ensure its workspace and AGENTS.md exist too (for upgrades)
-    await ensureAgentWorkspace(agents[0].id, agents[0].name);
-    await config.set('agentsList', agents);
-    return agents[0].id;
+    const { id, name } = agents[0];
+    // Synced config can arrive before AGENTS.md. A local template would
+    // turn the first download into a concurrent edit.
+    if (config.get('sync.enabled')) {
+      await ensureWorkspaceDirectories(id);
+    } else {
+      const normalized = agents.map((agent) => ({ ...agent, ...normalizeAgent(agent) }));
+      if (JSON.stringify(normalized) !== JSON.stringify(agents)) {
+        await config.set('agentsList', normalized);
+      }
+      await ensureAgentWorkspace(id, name);
+    }
+    return id;
   }
 
   const id = generateAgentId();
@@ -307,21 +316,22 @@ Maintain notes about the user and your work in memory files. Use memory tools to
 `;
 }
 
+async function ensureWorkspaceDirectories(agentId) {
+  const dir = await getWorkspaceDir(agentId);
+  for (const name of ['memory', 'skills', 'files']) {
+    await dir.getDirectoryHandle(name, { create: true });
+  }
+}
+
 /**
- * Ensure an agent's workspace directories exist.
- * Uses the stable agent ID as the directory name.
+ * Ensure an agent's workspace directories and identity file exist.
  * @param {string} agentId
  * @param {string} [name] — optional display name for AGENTS.md
  */
 export async function ensureAgentWorkspace(agentId, name) {
-  const dirName = await getWorkspaceDirName(agentId);
-  await getDirectory(WORKSPACE_DIR, dirName, 'memory');
-  await getDirectory(WORKSPACE_DIR, dirName, 'skills');
-  await getDirectory(WORKSPACE_DIR, dirName, 'files');
-
-  // Create default AGENTS.md if it doesn't exist yet
+  await ensureWorkspaceDirectories(agentId);
   const existing = await readAgentAgentsFile(agentId);
-  if (!existing) {
-    await writeAgentAgentsFile(agentId, defaultAgentsMd(agentId, name || dirName));
+  if (existing === null) {
+    await writeAgentAgentsFile(agentId, defaultAgentsMd(agentId, name || agentId));
   }
 }

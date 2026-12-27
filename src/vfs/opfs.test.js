@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
+import { loadStartupSessions, startupFailure } from '../sessionStartup.js';
 import { createSessionSaveCoordinator } from '../sessionPersistence.js';
 import {
   immutableSessionData,
@@ -22,6 +23,8 @@ import {
   deleteSession,
   exportToZip,
   importFromZip,
+  loadSessionFolders,
+  saveSessionFolders,
   loadSessionMetadata,
   loadSessionMessages,
   loadSessions,
@@ -167,6 +170,19 @@ async function expectValidationError(input, root, code, options = undefined) {
   );
   assert.equal(root.entries.size, 0, 'preflight rejection must happen before OPFS is opened');
 }
+
+test('backup round-trips folder arrays and rejects malformed folder storage before writing', async () => {
+  const folders = [{ id: 'project', name: 'Project' }];
+  useMemoryOpfs();
+  await saveSessionFolders(folders);
+  const backup = await exportToZip();
+  useMemoryOpfs();
+  await importFromZip(backup);
+  assert.deepEqual(await loadSessionFolders(), folders);
+  const root = useMemoryOpfs();
+  const broken = await zipBytes([{ path: 'folders.json', data: '{}' }]);
+  await expectValidationError(broken, root, 'INVALID_CONTENT');
+});
 
 test('ZIP import preserves nested binary bytes', async () => {
   useMemoryOpfs();
@@ -790,7 +806,7 @@ test('actual decompressed bytes are bounded when ZIP metadata understates the si
 test('ZIP import hard limits are exported and remain compatible with valid overrides', async () => {
   assert.equal(ZIP_IMPORT_MAX_ENTRIES, 10_000);
   assert.equal(ZIP_IMPORT_MAX_FILE_BYTES, 64 * 1024 * 1024);
-  assert.equal(ZIP_IMPORT_MAX_TOTAL_BYTES, 256 * 1024 * 1024);
+  assert.equal(ZIP_IMPORT_MAX_TOTAL_BYTES, 512 * 1024 * 1024);
 
   const root = useMemoryOpfs();
   const input = await zipBytes([
@@ -1331,4 +1347,36 @@ test('compressed sessions respect decode limits and invalid settings default to 
   assert.deepEqual(await expandSessionBody(stored, size), messages);
   await assert.rejects(expandSessionBody(stored, size - 1), /size limit/);
   await assert.rejects(expandSessionBody({ v: 2, gzip: 'broken' }));
+});
+
+test('recovery diagnostics identify the failing stage without importing private error details', async () => {
+  useMemoryOpfs();
+  await writePathText('session.json', '{invalid', { internal: true });
+  await assert.rejects(loadStartupSessions(), ({ failure }) => failure.diagnostic.category === 'index');
+  const { diagnostic } = startupFailure(new Error('secret'), 'index', [{ title: 'Private' }]);
+  useMemoryOpfs();
+  await saveSessions([{ id: 'one', messages: [] }]);
+  const backup = await exportToZip({ materializeSessionRecovery: true, diagnostic });
+  const zip = await JSZip.loadAsync(await backup.arrayBuffer());
+  assert.equal(JSON.parse(zip.comment).stage, 'index');
+  assert.doesNotMatch(zip.comment, /secret|Private/);
+  assert.equal(zip.file('.sync/session-recovery.json'), null);
+  useMemoryOpfs();
+  await importFromZip(backup);
+  assert.deepEqual(await loadSessions(), [{ id: 'one', messages: [] }]);
+});
+
+test('transient checkpoint I/O failures retry instead of dropping the pending draft', async () => {
+  const root = useMemoryOpfs();
+  const sessions = [{ id: 'draft', messages: [{ id: 'one' }] }];
+  await writeSessionRecoveryJournal({ baseline: [], sessions });
+  const handle = root.entries.get('cherry-agent').entries.get('.sync').entries.get('session-recovery.json');
+  const read = handle.getFile.bind(handle);
+  let calls = 0;
+  handle.getFile = () => {
+    if (++calls === 1) throw new DOMException('Unavailable', 'NotReadableError');
+    return read();
+  };
+  assert.deepEqual((await loadStartupSessions()).sessions, sessions);
+  assert.equal(calls, 2);
 });

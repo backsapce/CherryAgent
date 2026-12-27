@@ -35,8 +35,8 @@ const SYNC_DIR = '.sync';
 
 export const ZIP_IMPORT_MAX_ENTRIES = 10_000;
 export const ZIP_IMPORT_MAX_FILE_BYTES = 64 * 1024 * 1024;
-export const ZIP_IMPORT_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
-export const ZIP_IMPORT_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
+export const ZIP_IMPORT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+export const ZIP_IMPORT_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
 export const SESSION_RECOVERY_MAX_BYTES = 64 * 1024 * 1024;
 export const SESSION_RECOVERY_MAX_SESSIONS = 20_000;
 export const SESSION_RECOVERY_MAX_MESSAGES = 200_000;
@@ -776,7 +776,9 @@ const MAX_SESSION_ID_BYTES = 250; // Leave room for the ".json" suffix in a 255-
 const SESSION_RECOVERY_FILE = `${SYNC_DIR}/session-recovery.json`;
 
 function sessionRecoveryError(reason, cause = undefined) {
-  return new Error(`Session recovery journal is invalid: ${reason}`, cause ? { cause } : undefined);
+  const error = new Error(`Session recovery journal is invalid: ${reason}`, { cause });
+  error.code = 'INVALID_SESSION_JOURNAL';
+  return error;
 }
 
 function validateRecoverySessionId(value) {
@@ -1002,7 +1004,13 @@ async function cloudBlob(path, index) {
   const ref = index.files.get(path);
   if (!ref) return null;
   const { readCloudSessionFile } = await import('../sync/syncManager.js');
-  return readCloudSessionFile(path, ref, index.backendId);
+  try {
+    return await readCloudSessionFile(path, ref, index.backendId);
+  } catch (cause) {
+    const error = new Error('Cloud session read failed', { cause });
+    error.code = 'CLOUD_SESSION_READ';
+    throw error;
+  }
 }
 
 async function deleteCloudPaths(paths, index) {
@@ -1674,6 +1682,9 @@ async function sessionExportSnapshot(root, options) {
     }
   }
 
+  // A journal can predate remote edits. Never present it as a complete
+  // recovery backup when the current remote version could not be read.
+  if (storedSessionError?.code === 'CLOUD_SESSION_READ') throw storedSessionError;
   if (options.materializeSessionRecovery === true) {
     const journal = await readSessionRecoveryJournal();
     if (journal) {
@@ -1701,13 +1712,26 @@ function isRuntimeSessionStoragePath(path) {
  * `materializeSessionRecovery` validates the private crash journal and writes
  * its recovered view as normal session index/body files; `.sync` itself is
  * never included in either export mode.
- * @param {{materializeSessionRecovery?: boolean}} [options]
+ * @param {{materializeSessionRecovery?: boolean, diagnostic?: object, onImportLimit?: Function}} [options]
  * @returns {Promise<Blob>}
  */
 export async function exportToZip(options = {}) {
   const root = await getRootDir();
   const zip = new JSZip();
   const sessionSnapshot = await sessionExportSnapshot(root, options);
+  if (options.materializeSessionRecovery && options.diagnostic) {
+    // A comment is visible to diagnostic tools but never restored into OPFS.
+    zip.comment = JSON.stringify(options.diagnostic);
+  }
+  let totalBytes = 0;
+  let largest = 0;
+  const encoder = new TextEncoder();
+  function addFile(path, data, settings) {
+    const bytes = typeof data === 'string' ? encoder.encode(data) : data;
+    largest = Math.max(largest, bytes.byteLength);
+    totalBytes += bytes.byteLength;
+    zip.file(path, bytes, settings);
+  }
 
   async function collect(dir, prefix = '') {
     for (const { name, kind } of await listEntries(dir)) {
@@ -1719,7 +1743,7 @@ export async function exportToZip(options = {}) {
       if (isRuntimeSessionStoragePath(path)) continue;
       if (kind === 'file') {
         const file = await (await dir.getFileHandle(name)).getFile();
-        zip.file(path, new Uint8Array(await file.arrayBuffer()));
+        addFile(path, new Uint8Array(await file.arrayBuffer()));
       } else {
         await collect(await dir.getDirectoryHandle(name), path);
       }
@@ -1728,17 +1752,24 @@ export async function exportToZip(options = {}) {
 
   await collect(root);
   if (sessionSnapshot) {
-    zip.file(SESSION_FILE, JSON.stringify(sessionSnapshot.metadata, null, 2), {
+    addFile(SESSION_FILE, JSON.stringify(sessionSnapshot.metadata, null, 2), {
       createFolders: false,
     });
     for (const { id, messages } of sessionSnapshot.bodies) {
-      zip.file(
+      addFile(
         `${SESSIONS_DIR}/${id}.json`,
         JSON.stringify(messages, null, 2)
       );
     }
   }
-  return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+  const backup = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+  // Never withhold the only recovery copy. Warn if the user would be
+  // unable to reimport it under the browser's safety limits.
+  if (backup.size > ZIP_IMPORT_MAX_ARCHIVE_BYTES || totalBytes > ZIP_IMPORT_MAX_TOTAL_BYTES
+      || largest > ZIP_IMPORT_MAX_FILE_BYTES || Object.keys(zip.files).length > ZIP_IMPORT_MAX_ENTRIES) {
+    options.onImportLimit?.();
+  }
+  return backup;
 }
 
 function zipImportLimit(value, hardLimit, name) {
@@ -1990,6 +2021,7 @@ function validatePreparedMergeableEntry(path, bytes) {
   }
   const data = parseMergeableFile(path, text);
   const expectsArray = [
+    FOLDERS_FILE,
     'session.json',
     'chat.json',
     'chats.json',
@@ -2003,7 +2035,7 @@ function validatePreparedMergeableEntry(path, bytes) {
     );
   }
   if (bodyId != null) validateSessionMessageArray(data, path);
-  return SESSION_INDEX_FILES.has(path) || bodyId != null ? data : null;
+  return SESSION_INDEX_FILES.has(path) ? data : null;
 }
 
 function validatePreparedSessionData(prepared) {
@@ -2150,7 +2182,9 @@ async function preflightZipImport(zip, options = {}) {
     );
     const structuredData = validatePreparedMergeableEntry(entry.path, bytes);
     actualTotal += bytes.byteLength;
-    prepared.push({ path: entry.path, bytes, structuredData });
+    // Keep only the session indexes for cross-file validation. Retaining
+    // both decoded JSON and inflated bytes here multiplies peak memory.
+    prepared.push({ path: entry.path, file: entry.file, size: bytes.byteLength, structuredData });
   }
   validatePreparedSessionData(prepared);
   return prepared;
@@ -2220,9 +2254,11 @@ export async function importFromZip(blob, options = {}) {
       `ZIP archive exceeds the ${limits.maxArchiveBytes} byte compressed-input limit`
     );
   }
+  // Both passes must see identical input, including when a caller owns a
+  // mutable Uint8Array. A File/Blob already provides a private snapshot.
   const zipInput = typeof Blob !== 'undefined' && blob instanceof Blob
     ? await blob.arrayBuffer()
-    : blob;
+    : new Uint8Array(blob instanceof ArrayBuffer ? blob.slice(0) : blob);
   const zip = await JSZip.loadAsync(zipInput);
   const preparedEntries = await preflightZipImport(zip, { ...options, ...limits });
   await validateImportDestinationPaths(preparedEntries);
@@ -2237,7 +2273,11 @@ export async function importFromZip(blob, options = {}) {
       );
       return indexWeight(left.path) - indexWeight(right.path);
     });
-    for (const { path, bytes } of orderedEntries) {
+    // Reinflate one validated entry at a time in commit order.
+    let writtenBytes = 0;
+    for (const { path, file, size } of orderedEntries) {
+      const bytes = await readZipEntryBytes(file, path, size, writtenBytes, limits);
+      writtenBytes += bytes.byteLength;
       const parts = path.split('/');
       const fileName = parts.pop();
       const dir = await getDirectory(...parts);
@@ -2757,12 +2797,10 @@ export async function getAgentFilesDir(agentId) {
  * @returns {Promise<string|null>}
  */
 export async function readAgentAgentsFile(agentId) {
-  try {
-    const dir = await getAgentDir(agentId);
-    return await readText(dir, 'AGENTS.md');
-  } catch {
-    return null;
-  }
+  const dir = await getAgentDir(agentId);
+  // readText already handles missing files. An I/O failure must never
+  // authorize writing a fresh template over an existing identity.
+  return readText(dir, 'AGENTS.md');
 }
 
 /**

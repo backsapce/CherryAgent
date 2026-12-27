@@ -10,10 +10,8 @@ import {
   clearAll,
   deleteSession as deleteSessionFile,
   exportToZip,
-  readSessionRecoveryJournal,
   writeSessionRecoveryJournal,
   clearSessionRecoveryJournal,
-  cloudRecoveryBodies,
 } from './vfs/opfs';
 import {
   requestPersistentStorage,
@@ -45,12 +43,12 @@ import {
 import { editUserMessageAndDiscardFollowing } from './messageHistory';
 import {
   immutableSessionData,
-  reconcileSessionRecoveryJournal,
   reconcileStoredSessions,
   sessionMetadataOnly,
   snapshotSessions,
   sortSessions,
 } from './sessionRefresh';
+import { loadStartupSessions, loadStoredSessionBodies, startupFailure, withStoredSessionBodies } from './sessionStartup';
 import { useSessionCompression } from './useSessionCompression';
 import { createSessionSaveCoordinator } from './sessionPersistence';
 import {
@@ -104,17 +102,6 @@ function sessionTimeFields(date = new Date()) {
     updatedAt: formatTime(date),
     updatedAtMs: date.getTime(),
   };
-}
-
-async function loadStoredSessionBodies(ids, bodies = new Map()) {
-  for (const id of ids) bodies.set(id, await loadSessionMessages(id, { immutable: true, refreshCloud: false }));
-  return bodies;
-}
-
-function withStoredSessionBodies(metadata, bodies) {
-  return immutableSessionData(sortSessions(metadata.map((session) => (
-    bodies.has(session.id) ? { ...session, messages: bodies.get(session.id) } : session
-  ))));
 }
 
 function sessionHasRunningRemote(sessions, sessionId) {
@@ -650,61 +637,48 @@ function App() {
         if (savedNickname) setUserNickname(savedNickname);
         const savedAvatar = config.get('general.avatar');
         if (savedAvatar) setAvatar(savedAvatar);
-        return Promise.all([
-          loadSessionMetadata()
-            .then(async (saved) => {
-              let recoveryJournal = null;
-              try {
-                recoveryJournal = await readSessionRecoveryJournal();
-              } catch (error) {
-                // A malformed recovery journal must never make otherwise-good
-                // primary session storage unopenable. Leave it untouched for
-                // inspection and replace it after the next durable save.
-                console.warn('Ignoring invalid session recovery journal:', error);
+        return loadStartupSessions()
+          .then(({ baseline, sessions: sorted, hasJournal }) => {
+            // Keep the loaded value itself as the initial immutable
+            // baseline. Deep-cloning hundreds of MB of history here can
+            // exhaust the tab before the first render.
+            persistedSessionsRef.current = baseline;
+            // Even a stale recovery journal gets one normal save. Only that
+            // durable save is allowed to clear the isolated checkpoint.
+            skipNextSessionSaveRef.current = hasJournal ? null : sorted;
+            sessionsRef.current = sorted;
+            setSessions(sorted);
+            if (sorted.length) {
+              // Restore per-session agent assignments from persisted session metadata
+              const agentMap = {};
+              const llmMap = {};
+              for (const session of sorted) {
+                if (session.agentId) agentMap[session.id] = session.agentId;
+                if (session.llmProfileId) llmMap[session.id] = session.llmProfileId;
               }
-              const journalBodyIds = new Set(recoveryJournal?.sessions
-                .filter(({ messages }) => messages).map(({ id }) => id));
-              const savedBodies = await cloudRecoveryBodies(recoveryJournal);
-              const unread = saved.map(({ id }) => id).filter((id) => journalBodyIds.has(id) && !savedBodies.has(id));
-              await loadStoredSessionBodies(unread, savedBodies);
-              const sortedSaved = withStoredSessionBodies(saved, savedBodies);
-              const sorted = recoveryJournal
-                ? immutableSessionData(reconcileSessionRecoveryJournal(sortedSaved, recoveryJournal).sessions)
-                : sortedSaved;
-              // Keep the loaded value itself as the initial immutable
-              // baseline. Deep-cloning hundreds of MB of history here can
-              // exhaust the tab before the first render.
-              persistedSessionsRef.current = sortedSaved;
-              // Even a stale recovery journal gets one normal save. Only that
-              // durable save is allowed to clear the isolated checkpoint.
-              skipNextSessionSaveRef.current = recoveryJournal ? null : sorted;
-              sessionsRef.current = sorted;
-              setSessions(sorted);
-              if (saved.length) {
-                // Restore per-session agent assignments from persisted session metadata
-                const agentMap = {};
-                const llmMap = {};
-                for (const session of sorted) {
-                  if (session.agentId) agentMap[session.id] = session.agentId;
-                  if (session.llmProfileId) llmMap[session.id] = session.llmProfileId;
-                }
-                setSessionAgents(agentMap);
-                setSessionLlmProfiles(llmMap);
-                // Set lastAgentId from the most recent session that has an agent
-                const lastWithAgent = sorted.find((c) => c.agentId);
-                if (lastWithAgent) setLastAgentId(lastWithAgent.agentId);
-              }
-              sessionLoadSucceeded = true;
-              sessionPersistenceReadyRef.current = true;
-            })
-            .catch((err) => { console.error('OPFS load failed:', err); setInitError('Failed to load sessions'); }),
-          llm.init()
-            .then(() => {
-              setCurrentLlmProfileId(llm.getActiveProfileId());
-              setLlmReady(true);
-            })
-            .catch((err) => { console.error('LLM init failed:', err); }),
-        ]);
+              setSessionAgents(agentMap);
+              setSessionLlmProfiles(llmMap);
+              // Set lastAgentId from the most recent session that has an agent
+              const lastWithAgent = sorted.find((c) => c.agentId);
+              if (lastWithAgent) setLastAgentId(lastWithAgent.agentId);
+            }
+            sessionLoadSucceeded = true;
+            sessionPersistenceReadyRef.current = true;
+          })
+          .catch((err) => {
+            console.error('OPFS load failed:', err);
+            setInitError(err.failure || startupFailure(err, 'index'));
+          });
+      })
+      .then(() => {
+        // LLM migration can write config. Keep it outside failed startup.
+        if (!sessionLoadSucceeded) return;
+        return llm.init()
+          .then(() => {
+            setCurrentLlmProfileId(llm.getActiveProfileId());
+            setLlmReady(true);
+          })
+          .catch((err) => { console.error('LLM init failed:', err); });
       })
       .then(() => {
         // Do not create or rewrite any secondary workspace data while primary
@@ -741,7 +715,7 @@ function App() {
       })
       .catch((err) => {
         console.error('Config init failed:', err);
-        setInitError(err.message || 'Failed to load configuration');
+        setInitError(startupFailure(err, 'config'));
       })
       .finally(() => {
         // Never enable persistence over an empty fallback after a failed OPFS
@@ -3150,7 +3124,11 @@ function App() {
     const resumeAutoSync = suspendAutoSync();
     try {
       await waitForSyncIdle();
-      const blob = await exportToZip({ materializeSessionRecovery: true });
+      const blob = await exportToZip({
+        materializeSessionRecovery: true,
+        diagnostic: initError?.diagnostic,
+        onImportLimit: () => setStartupRecoveryError(appT('dataSettings.exportTooLarge')),
+      });
       downloadBlobFile(
         `cherry-agent-recovery-${new Date().toISOString().slice(0, 10)}.zip`,
         blob
@@ -3162,7 +3140,7 @@ function App() {
       startupRecoveryBusyRef.current = false;
       setStartupRecoveryBusy(null);
     }
-  }, []);
+  }, [appT, initError]);
 
   const handleStartupFactoryReset = useCallback(async () => {
     if (startupRecoveryBusyRef.current) return;
@@ -3199,15 +3177,25 @@ function App() {
   // Sandbox auto-expires after 30 minutes of inactivity.
 
   if (!loaded) {
+    const diagnostic = initError?.diagnostic;
+    const cloud = diagnostic?.category === 'cloud';
     return <div className="app" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column' }}>
       {initError ? (
-        <div style={{ width: 'min(560px, calc(100vw - 32px))', textAlign: 'center' }}>
-          <h2 style={{ margin: '0 0 8px' }}>Local data needs recovery</h2>
-          <p style={{ color: 'var(--color-error)', margin: 0 }}>Initialization failed: {initError}</p>
-          <p style={{ margin: '12px 0 0', lineHeight: 1.5 }}>
-            Reloading may help after a temporary storage error. If it does not,
-            export a backup before resetting. Recovery backups can contain API keys and other private data.
+        <div style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: '95vh', overflow: 'auto', textAlign: 'center' }}>
+          <h2 style={{ margin: '0 0 8px' }}>{appT('startup.paused')}</h2>
+          <p role="alert" style={{ color: 'var(--color-error)', margin: 0 }}>
+            {appT(`startup.${diagnostic.category}`)}
           </p>
+          <p style={{ margin: '12px 0 0', lineHeight: 1.5 }}>{appT('startup.protected')}</p>
+          <small>{diagnostic.stage} · {diagnostic.error}{diagnostic.status && ` · HTTP ${diagnostic.status}`}</small>
+          {initError.titles.length > 0 && (
+            <details style={{ marginTop: 12 }}>
+              <summary>{appT('startup.preview', { count: initError.titles.length })}</summary>
+              <ol style={{ textAlign: 'left', maxHeight: '25vh', overflow: 'auto', overflowWrap: 'anywhere' }}>
+                {initError.titles.map((title, i) => <li key={i}>{title || appT('session.newSession')}</li>)}
+              </ol>
+            </details>
+          )}
           {startupRecoveryError && (
             <p role="alert" style={{ color: 'var(--color-error)', margin: '12px 0 0' }}>
               {startupRecoveryError}
@@ -3219,22 +3207,22 @@ function App() {
               onClick={() => window.location.reload()}
               style={{ padding: '8px 16px', borderRadius: 6, border: '1px solid var(--color-border)', background: 'var(--color-surface)', cursor: startupRecoveryBusy ? 'default' : 'pointer' }}
             >
-              Reload
+              {appT('message.retry')}
             </button>
             <button
               disabled={Boolean(startupRecoveryBusy)}
               onClick={handleStartupBackup}
               style={{ padding: '8px 16px', borderRadius: 6, border: '1px solid var(--color-border-subtle)', background: 'var(--color-surface)', cursor: startupRecoveryBusy ? 'default' : 'pointer' }}
             >
-              {startupRecoveryBusy === 'export' ? 'Exporting backup…' : 'Export recovery backup'}
+              {appT(startupRecoveryBusy === 'export' ? 'startup.exporting' : 'startup.export')}
             </button>
-            <button
+            {!cloud && <button
               disabled={Boolean(startupRecoveryBusy)}
               onClick={handleStartupFactoryReset}
               style={{ padding: '8px 16px', borderRadius: 6, border: '1px solid var(--color-danger-fill)', background: 'var(--color-danger-fill)', color: 'var(--color-danger-fg)', cursor: startupRecoveryBusy ? 'default' : 'pointer' }}
             >
-              {startupRecoveryBusy === 'reset' ? 'Resetting…' : 'Factory reset'}
-            </button>
+              {appT(startupRecoveryBusy === 'reset' ? 'startup.resetting' : 'startup.reset')}
+            </button>}
           </div>
         </div>
       ) : 'Loading...'}

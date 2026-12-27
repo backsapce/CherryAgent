@@ -2017,9 +2017,14 @@ const Settings = ({
                       setDataExporting(true);
                       setDataMessage(null);
                       try {
-                        const blob = await runWithStorageBarrier(() => exportToZip());
+                        let oversized = false;
+                        const blob = await runWithStorageBarrier(() => exportToZip({
+                          onImportLimit: () => { oversized = true; },
+                        }));
                         downloadBlobFile(`cherry-agent-backup-${new Date().toISOString().slice(0, 10)}.zip`, blob);
-                        setDataMessage({ type: 'success', text: t('dataSettings.exportSuccess') });
+                        setDataMessage(oversized
+                          ? { type: 'error', text: t('dataSettings.exportTooLarge') }
+                          : { type: 'success', text: t('dataSettings.exportSuccess') });
                       } catch (err) {
                         setDataMessage({ type: 'error', text: t('dataSettings.exportFailed', { error: err.message }) });
                       } finally {

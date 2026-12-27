@@ -6,6 +6,22 @@
     "sendHint": "发送消息开始会话",
     "image": "[图片]"
   },
+  "startup": {
+    "paused": "启动已暂停",
+    "cloud": "恢复会话时无法读取云端数据。请检查网络连接和云端存储权限后重试。",
+    "storage": "浏览器暂时无法读取本地存储。请稍后重试。",
+    "config": "无法加载本地配置，请检查浏览器存储权限和 config.yaml。",
+    "index": "无法读取会话索引，请检查本地存储和 session.json。",
+    "journal": "无法读取会话恢复日志，请稍后重试。",
+    "bodies": "无法加载恢复所需的会话正文。",
+    "merge": "无法合并会话和恢复日志。",
+    "protected": "已暂停自动保存和同步。请先重试，保留本地数据。恢复备份可能含有密钥和私密内容，请妥善保管。",
+    "preview": "查看本地索引中的 {count} 个会话标题（只读）",
+    "export": "导出恢复备份",
+    "exporting": "正在导出…",
+    "reset": "恢复出厂设置",
+    "resetting": "正在重置…"
+  },
   "session": {
     "menu": "会话菜单",
     "sort": "排序",
@@ -258,6 +274,7 @@
     "importDesc": "从之前导出的 zip 文件恢复会话和配置。这将覆盖现有数据。",
     "importing": "导入中...",
     "import": "导入",
+    "exportTooLarge": "已导出，但备份超出当前导入限制。请保留本地数据，切勿重置。",
     "exportSuccess": "导出成功。",
     "exportFailed": "导出失败：{error}",
     "importSuccess": "导入完成。请刷新页面以应用更改。",

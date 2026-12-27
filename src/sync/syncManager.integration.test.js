@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import yaml from 'js-yaml';
+import { createAgent, ensureDefaultAgent } from '../agents/agents.js';
+import { loadStartupSessions } from '../sessionStartup.js';
 import config from '../config/config.js';
 import { immutableSessionData } from '../sessionRefresh.js';
 import { normalizeSessionArchive, sessionArchivePolicy } from './sessionCloud.js';
@@ -3456,5 +3458,131 @@ test('a wider retention window restores only the newly local range, including in
     await syncNow(wider);
     assert.ok(await pathMissing('sessions/age-20.json'));
     assert.equal(await pathMissing('sessions/age-2.json'), false);
+  } finally { restore(); }
+});
+
+test('agent startup with synced config pulls custom AGENTS.md without a template conflict', async () => {
+  const backend = new MemoryBackend();
+  const restore = installBackend(backend);
+  const agent = { id: 'agent-synced', name: 'Synced' };
+  const sync = { ...SYNC_CONFIG, enabled: true };
+  const settings = yaml.dump({ sync, agentsList: [agent] });
+  const path = `workspace/${agent.id}/AGENTS.md`;
+  const identity = '# My own instructions\n';
+  try {
+    useMemoryOpfs();
+    await writePathText('config.yaml', settings, { internal: true });
+    await writePathText(path, identity, { internal: true });
+    await syncNow(sync);
+
+    // On the second device config is available before workspace files arrive.
+    useMemoryOpfs();
+    await writePathText('config.yaml', settings, { internal: true });
+    await config.init();
+    const beforeStartup = MemoryFileHandle.nextTimestamp;
+    assert.equal(await ensureDefaultAgent(), agent.id);
+    assert.ok(await pathMissing(path));
+    assert.equal(MemoryFileHandle.nextTimestamp, beforeStartup);
+
+    const { pulled, pushed } = await syncNow(sync);
+    assert.equal(pulled.conflicts, 0);
+    assert.equal(await readPathText(path), identity);
+    assert.equal(pushed.uploaded, 0);
+  } finally { restore(); }
+});
+
+test('agent startup without sync backfills missing AGENTS.md and preserves empty or custom files', async () => {
+  useMemoryOpfs();
+  await config.init();
+  const agent = { id: 'agent-local', name: 'Local' };
+  const path = `workspace/${agent.id}/AGENTS.md`;
+  await config.set('agentsList', [agent]);
+  await ensureDefaultAgent();
+  assert.match(await readPathText(path), /^# Agent: Local$/m);
+  for (const content of ['', 'My instructions']) {
+    await writePathText(path, content, { internal: true });
+    const beforeStartup = MemoryFileHandle.nextTimestamp;
+    await ensureDefaultAgent();
+    assert.equal(await readPathText(path), content);
+    assert.equal(MemoryFileHandle.nextTimestamp, beforeStartup);
+  }
+});
+
+test('agent startup and explicit creation still initialize new agents with sync enabled', async () => {
+  useMemoryOpfs();
+  await config.init();
+  await config.set('sync', { ...SYNC_CONFIG, enabled: true });
+  const id = await ensureDefaultAgent();
+  const added = await createAgent('New agent');
+  for (const agent of [{ id, name: id }, added]) {
+    const dir = `workspace/${agent.id}`;
+    assert.ok((await readPathText(`${dir}/AGENTS.md`)).includes(`# Agent: ${agent.name}\n`));
+    assert.equal(JSON.parse(await readPathText(`${dir}/meta.json`)).id, agent.id);
+  }
+});
+
+test('a failed identity read never replaces a custom file with the default template', async () => {
+  const root = useMemoryOpfs();
+  await config.init();
+  const id = await ensureDefaultAgent();
+  const path = `workspace/${id}/AGENTS.md`;
+  await writePathText(path, 'Custom instructions');
+  const handle = path.split('/').reduce((dir, name) => dir.entries.get(name), root.entries.get('cherry-agent'));
+  const getFile = handle.getFile;
+  handle.getFile = async () => { throw new DOMException('Read failed', 'NotReadableError'); };
+  await assert.rejects(ensureDefaultAgent(), { name: 'NotReadableError' });
+  handle.getFile = getFile;
+  assert.equal(await readPathText(path), 'Custom instructions');
+});
+
+test('startup preserves the journal across a failed cloud read and reconciles on retry', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const original = { id: 'session', title: 'Private title', updatedAtMs: 10, messages: [{ id: 'initial' }] };
+  try {
+    const first = useMemoryOpfs();
+    await config.init();
+    await config.set('sync', CLOUD_CONFIG);
+    await saveSessions([original]);
+    await syncNow(CLOUD_CONFIG);
+    const second = useMemoryOpfs();
+    await pullSync(CLOUD_CONFIG);
+    await config.init();
+    const messages = await loadSessionMessages(original.id, { immutable: true });
+    const baseline = immutableSessionData([{ ...original, messages }]);
+    await writeSessionRecoveryJournal({
+      baseline,
+      sessions: [{ ...original, updatedAtMs: 20, messages: [...messages, { id: 'draft' }] }],
+    });
+    useMemoryOpfs(first);
+    await saveSessions([{ ...original, updatedAtMs: 30, messages: [...messages, { id: 'remote' }] }], baseline);
+    await syncNow(CLOUD_CONFIG);
+    useMemoryOpfs(second);
+    await pullSync(CLOUD_CONFIG);
+    const journal = await readPathText('.sync/session-recovery.json');
+    const read = store.getBytes.bind(store);
+    const denied = Object.assign(new Error('secret URL'), { $metadata: { httpStatusCode: 403 } });
+    store.getBytes = () => { throw denied; };
+    const before = MemoryFileHandle.nextTimestamp;
+    await assert.rejects(loadStartupSessions(), ({ failure }) => {
+      assert.deepEqual(failure.titles, [original.title]);
+      assert.equal(failure.diagnostic.category, 'cloud');
+      assert.equal(failure.diagnostic.status, 403);
+      assert.doesNotMatch(JSON.stringify(failure.diagnostic), /secret|Private/);
+      return true;
+    });
+    await assert.rejects(exportToZip({ materializeSessionRecovery: true }), { code: 'CLOUD_SESSION_READ' });
+    assert.equal(MemoryFileHandle.nextTimestamp, before);
+    assert.equal(await readPathText('.sync/session-recovery.json'), journal);
+    let calls = 0;
+    store.getBytes = (...args) => {
+      if (++calls === 1) throw new TypeError('Failed to fetch');
+      return read(...args);
+    };
+    const recovered = await loadStartupSessions();
+    assert.equal(calls, 2);
+    assert.deepEqual(recovered.baseline[0].messages.map(m => m.id), ['initial', 'remote']);
+    assert.deepEqual(recovered.sessions[0].messages.map(m => m.id).sort(), ['draft', 'initial', 'remote']);
+    assert.equal(await readPathText('.sync/session-recovery.json'), journal);
   } finally { restore(); }
 });
