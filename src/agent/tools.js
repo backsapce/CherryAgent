@@ -62,7 +62,6 @@ import {
   writeAgentFile,
 } from '../vfs/opfs.js';
 import config from '../config/config.js';
-import llm from '../models/llm.js';
 import { listAgents } from '../agents/agents.js';
 import { SPAWN_AGENT_TOOL, spawnAgents } from './spawnAgent.js';
 
@@ -953,15 +952,15 @@ registry.register({
     const { runAgentLoop } = await import('./loop.js');
     return spawnAgents(input, ctx, {
       agents: await listAgents(),
-      runAgent: async (agent, options) => {
-        const profile = resolveSpawnProfile(agent, ctx);
-        return runAgentLoop({
-          ...options,
-          ...profile,
-          languageModel: await llm.getLanguageModel(profile.llmProfileId, agent),
-          agentUrl: ctx.agentUrl || null,
-        });
-      },
+      runAgent: (_agent, options) => runAgentLoop({
+        ...options,
+        languageModel: ctx.languageModel,
+        llmProfileId: ctx.llmProfileId,
+        provider: ctx.provider,
+        model: ctx.model,
+        contextWindow: ctx.contextWindow,
+        agentUrl: ctx.agentUrl || null,
+      }),
     });
   },
 });
@@ -995,27 +994,4 @@ function formatMemoryEntries(entries) {
       return `- ${entry.id} [${entry.type}; ${entry.importance}${tags}; updated ${entry.updatedAt}]\n  ${entry.content}`;
     })
     .join('\n');
-}
-
-/**
- * A delegated agent keeps its own configured model profile when it has a
- * usable one; otherwise it inherits the caller's frozen profile.
- */
-function resolveSpawnProfile(subAgent, ctx) {
-  const fallback = {
-    llmProfileId: ctx.llmProfileId,
-    provider: ctx.provider,
-    model: ctx.model,
-    contextWindow: ctx.contextWindow,
-  };
-  const ownProfileId = subAgent?.llmProfileId;
-  if (!ownProfileId || ownProfileId === ctx.llmProfileId) return fallback;
-  const profile = llm.getActiveConfig(ownProfileId);
-  if (!profile?.id || !profile.configured) return fallback;
-  return {
-    llmProfileId: ownProfileId,
-    provider: profile.provider || ctx.provider,
-    model: profile.model || ctx.model,
-    contextWindow: profile.contextWindow || ctx.contextWindow,
-  };
 }

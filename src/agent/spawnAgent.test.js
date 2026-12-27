@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import { simulateReadableStream } from 'ai';
 import { MockLanguageModelV3 } from 'ai/test';
 import config from '../config/config.js';
 import { getAgent, updateAgentConfig } from '../agents/agents.js';
 import llm from '../models/llm.js';
+import { writeAgentAgentsFile } from '../vfs/opfs.js';
 import { getEnabledToolSchemas, registry } from './tools.js';
 import { runAgentLoop } from './loop.js';
 import { compactToolResultForModel } from './toolObservation.js';
@@ -21,10 +22,6 @@ const CHILD_PROFILE = 'profile-child';
 
 let rootDir;
 
-const originalGetLanguageModel = llm.getLanguageModel;
-const originalGetActiveConfig = llm.getActiveConfig;
-const originalGetRuntimeConfig = llm.getRuntimeConfig;
-
 beforeEach(async () => {
   rootDir = new TestDirectoryHandle();
   Object.defineProperty(globalThis, 'navigator', {
@@ -36,12 +33,6 @@ beforeEach(async () => {
     },
   });
   await config.init();
-});
-
-afterEach(() => {
-  llm.getLanguageModel = originalGetLanguageModel;
-  llm.getActiveConfig = originalGetActiveConfig;
-  llm.getRuntimeConfig = originalGetRuntimeConfig;
 });
 
 test('spawn_agent is hidden from delegated runs (depth gating)', () => {
@@ -64,31 +55,28 @@ test('runtime tool catalogs match except browser-only storage tools', () => {
   }
 });
 
-test('sandbox roster sends profiles only for the current agent and same sandbox delegates', async () => {
+test('sandbox roster sends only identities for the current agent and same sandbox delegates', async (t) => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { href: 'https://app.example/' } } });
   try {
     await config.set('agentsList', [
-      { id: 'agent-current', name: 'Current' },
+      { id: 'agent-current', name: 'Current', llmProfileId: PARENT_PROFILE, reasoningEffort: 'high' },
       { id: 'agent-same', name: 'Same', runtimeMode: 'sandbox', sandboxUrl: 'https://sandbox.example/agent', llmProfileId: CHILD_PROFILE },
       { id: 'agent-other', name: 'Other', runtimeMode: 'sandbox', sandboxUrl: 'https://elsewhere.example', llmProfileId: 'private-other' },
       { id: 'agent-browser', name: 'Browser', runtimeMode: 'browser', sandboxUrl: 'https://sandbox.example', llmProfileId: 'private-browser' },
     ]);
-    llm.getActiveConfig = () => ({ configured: true });
-    const requestedProfiles = [];
-    llm.getRuntimeConfig = (profile) => {
-      requestedProfiles.push(profile);
-      return { provider: 'openai', model: 'custom-child', apiKey: 'child-key' };
-    };
-    const options = {
-      agentId: 'agent-current', sandboxUrl: 'https://sandbox.example', llmProfileId: PARENT_PROFILE,
-    };
+    await writeAgentAgentsFile('agent-same', 'Same agent identity');
+    t.mock.method(llm, 'getActiveConfig', (id) => ({ id, configured: true }));
+    const getRuntimeConfig = t.mock.method(llm, 'getRuntimeConfig', () => ({ apiKey: 'child-secret' }));
+    const options = { agentId: 'agent-current', sandboxUrl: 'https://sandbox.example' };
     const enabled = await prepareSandboxToolConfig(options);
-    assert.deepEqual(enabled.delegates.map(({ id }) => id), ['agent-current', 'agent-same']);
-    assert.deepEqual(requestedProfiles, [CHILD_PROFILE]);
+    assert.deepEqual(enabled.delegates, [
+      { id: 'agent-current', name: 'Current', agentIdentity: null },
+      { id: 'agent-same', name: 'Same', agentIdentity: 'Same agent identity' },
+    ]);
     await config.set('tools.disabled', ['spawn_agent']);
     assert.deepEqual(await prepareSandboxToolConfig(options), { delegates: [], disabledTools: ['spawn_agent'] });
-    assert.deepEqual(requestedProfiles, [CHILD_PROFILE]);
+    assert.equal(getRuntimeConfig.mock.callCount(), 0);
   } finally {
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else delete globalThis.window;
@@ -109,13 +97,8 @@ test('agent effort persists across reloads and resets on changing the default pr
   assert.equal((await getAgent('agent-a')).reasoningEffort, null);
 });
 
-test('agents sharing a sandbox profile keep separate effort settings and inherit profile or global defaults', async (t) => {
-  const sandboxUrl = 'https://sandbox.example';
-  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { href: 'https://app.example/' } } });
+test('agents running directly keep their own effort settings and profile or global defaults', async (t) => {
   t.after(async () => {
-    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
-    else delete globalThis.window;
     await config.set('llm', null);
     await llm.init();
   });
@@ -129,7 +112,7 @@ test('agents sharing a sandbox profile keep separate effort settings and inherit
   });
   await llm.init();
   await config.set('reasoning.defaultEffort', 'low');
-  const shared = { runtimeMode: 'sandbox', sandboxUrl, llmProfileId: PARENT_PROFILE };
+  const shared = { llmProfileId: PARENT_PROFILE };
   await config.set('agentsList', [
     { ...shared, id: 'caller', reasoningEffort: 'high' },
     { ...shared, id: 'own', reasoningEffort: 'low' },
@@ -140,10 +123,9 @@ test('agents sharing a sandbox profile keep separate effort settings and inherit
   const { reasoningEffort } = llm.getRuntimeConfig(PARENT_PROFILE, caller);
   assert.equal(reasoningEffort, 'high');
   assert.equal(llm.getRuntimeConfig(CHILD_PROFILE, caller).reasoningEffort, 'low');
-  const { delegates } = await prepareSandboxToolConfig({ agentId: caller.id, sandboxUrl, llmProfileId: PARENT_PROFILE, reasoningEffort });
-  assert.deepEqual(delegates.map(({ id, modelConfig }) => [id, modelConfig?.reasoningEffort ?? null]), [
-    ['caller', null], ['own', 'low'], ['inherit', 'medium'], ['first', null],
-  ]);
+  assert.equal(llm.getRuntimeConfig(PARENT_PROFILE, await getAgent('own')).reasoningEffort, 'low');
+  assert.equal(llm.getRuntimeConfig(PARENT_PROFILE, await getAgent('inherit')).reasoningEffort, 'medium');
+  assert.equal(llm.getRuntimeConfig(PARENT_PROFILE, await getAgent('first')).reasoningEffort, 'high');
   assert.equal(llm.getActiveConfig(PARENT_PROFILE).reasoningEffort, 'medium');
 });
 
@@ -176,12 +158,6 @@ test('a failed task no longer hides sibling results, and sub-agent usage is aggr
   await config.set('agentsList', [
     { id: 'agent-alpha01', name: 'alpha', createdAt: new Date().toISOString() },
   ]);
-  const capturedProfiles = [];
-  llm.getLanguageModel = (profileId) => {
-    capturedProfiles.push(profileId);
-    return createTextModel('sub report');
-  };
-
   const events = [];
   const result = await runAgentLoop({
     ...parentRunOptions('agent-alpha01', 'alpha'),
@@ -209,9 +185,6 @@ test('a failed task no longer hides sibling results, and sub-agent usage is aggr
   assert.equal(result.usage.turn_completion_tokens, 3);
   assert.equal(result.usage.turn_total_tokens, 6);
 
-  // The caller profile is inherited when the agent has no profile of its own.
-  assert.deepEqual(capturedProfiles, [PARENT_PROFILE]);
-
   // Sub-agent progress is surfaced through the parent's tool-status events.
   assert.ok(events.some((event) => (
     event.type === 'tool-status'
@@ -220,28 +193,34 @@ test('a failed task no longer hides sibling results, and sub-agent usage is aggr
   )));
 });
 
-test('a delegated agent uses its own configured model profile', async () => {
+test('self and named delegates reuse the active session model even when agent defaults differ', async (t) => {
   await config.set('agentsList', [
-    { id: 'agent-alpha01', name: 'alpha', createdAt: new Date().toISOString(), llmProfileId: CHILD_PROFILE, reasoningEffort: 'high' },
+    { id: 'agent-alpha01', name: 'alpha', llmProfileId: CHILD_PROFILE, reasoningEffort: 'high' },
+    { id: 'agent-beta002', name: 'beta', llmProfileId: CHILD_PROFILE, reasoningEffort: 'low' },
   ]);
-  const capturedProfiles = [];
-  llm.getActiveConfig = (profileId) => (profileId === CHILD_PROFILE
-    ? { id: CHILD_PROFILE, configured: true, provider: 'anthropic', model: 'claude-test', contextWindow: 12_345 }
-    : { id: null, configured: false });
-  llm.getLanguageModel = (profileId, agent) => {
-    capturedProfiles.push([profileId, agent.reasoningEffort]);
-    return createTextModel('sub report');
-  };
-
-  const result = await runAgentLoop({
-    ...parentRunOptions('agent-alpha01', 'alpha'),
-    languageModel: createSpawningParentModel({ task: 'single task' }),
+  await writeAgentAgentsFile('agent-alpha01', 'Alpha identity');
+  await writeAgentAgentsFile('agent-beta002', 'Beta identity');
+  t.mock.method(llm, 'getActiveConfig', (id) => ({ id, configured: true, provider: 'anthropic', model: 'claude-test' }));
+  const lookup = t.mock.method(llm, 'getLanguageModel', () => assert.fail('The session model is already resolved'));
+  const languageModel = createSpawningParentModel({
+    tasks: [{ task: 'default' }, { task: 'by name', agent_name: 'beta' }, { task: 'by id', agent_id: 'agent-beta002' }],
+  }, ({ prompt }) => {
+    const identity = JSON.stringify(prompt).match(/(Alpha|Beta) identity/);
+    return `${identity[1]} report`;
   });
+  const result = await runAgentLoop({ ...parentRunOptions('agent-alpha01', 'alpha'), languageModel });
+  const spawnCall = result.toolCalls.find((call) => call.name === 'spawn_agent');
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.match(spawnCall.result, /Agent alpha .*completed\.\n\nAlpha report/);
+  assert.equal(spawnCall.result.match(/Agent beta .*completed\.\n\nBeta report/g)?.length, 2);
+});
 
-  const spawnCall = result.toolCalls.find((toolCall) => toolCall.name === 'spawn_agent');
-  assert.equal(spawnCall.status, 'completed');
-  assert.match(spawnCall.result, /Agent alpha \(agent-alpha01\) completed\./);
-  assert.deepEqual(capturedProfiles, [[CHILD_PROFILE, 'high']]);
+test('the loop resolves a caller profile only once when no model was supplied', async (t) => {
+  await config.set('agentsList', [{ id: 'agent-alpha01', name: 'alpha', llmProfileId: CHILD_PROFILE }]);
+  const lookup = t.mock.method(llm, 'getLanguageModel', () => createSpawningParentModel({ task: 'single task' }));
+  const result = await runAgentLoop(parentRunOptions('agent-alpha01', 'alpha'));
+  assert.deepEqual(lookup.mock.calls.map(({ arguments: [id] }) => id), [PARENT_PROFILE]);
+  assert.match(result.toolCalls[0].result, /sub report/);
 });
 
 test('tasks sharing one workspace run sequentially while distinct workspaces stay parallel', async () => {
@@ -272,26 +251,16 @@ async function runWithConcurrencyTracking(agentId, agentName, spawnInput) {
   let active = 0;
   let maxActive = 0;
   let completed = 0;
-  llm.getLanguageModel = () => new MockLanguageModelV3({
-    doStream: async () => {
+  const result = await runAgentLoop({
+    ...parentRunOptions(agentId, agentName),
+    languageModel: createSpawningParentModel(spawnInput, async () => {
       active += 1;
       maxActive = Math.max(maxActive, active);
       await new Promise((resolve) => setTimeout(resolve, 15));
       active -= 1;
       completed += 1;
-      return {
-        stream: simulateReadableStream({
-          chunks: textChunks('sub report'),
-          initialDelayInMs: null,
-          chunkDelayInMs: null,
-        }),
-      };
-    },
-  });
-
-  const result = await runAgentLoop({
-    ...parentRunOptions(agentId, agentName),
-    languageModel: createSpawningParentModel(spawnInput),
+      return 'sub report';
+    }),
   });
   const spawnCall = result.toolCalls.find((toolCall) => toolCall.name === 'spawn_agent');
   assert.equal(spawnCall.status, 'completed');
@@ -319,10 +288,17 @@ function parentRunOptions(agentId, agentName) {
   };
 }
 
-function createSpawningParentModel(spawnInput) {
+function createSpawningParentModel(spawnInput, childReply = () => 'sub report') {
   let callCount = 0;
   return new MockLanguageModelV3({
-    doStream: async () => {
+    doStream: async (options) => {
+      if (!options.tools.some(({ name }) => name === 'spawn_agent')) {
+        return { stream: simulateReadableStream({
+          chunks: textChunks(await childReply(options)),
+          initialDelayInMs: null,
+          chunkDelayInMs: null,
+        }) };
+      }
       callCount += 1;
       if (callCount === 1) {
         return {
@@ -350,18 +326,6 @@ function createSpawningParentModel(spawnInput) {
         }),
       };
     },
-  });
-}
-
-function createTextModel(text) {
-  return new MockLanguageModelV3({
-    doStream: async () => ({
-      stream: simulateReadableStream({
-        chunks: textChunks(text),
-        initialDelayInMs: null,
-        chunkDelayInMs: null,
-      }),
-    }),
   });
 }
 

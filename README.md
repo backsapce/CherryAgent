@@ -97,13 +97,17 @@ Sandbox support is optional. CherryAgent works as a private browser session app 
 
 ### Browser vs. Sandbox Runtime
 
-Both runtimes use the same `spawn_agent` tool: select an existing agent by ID or
-name (default: the current agent), delegate up to four tasks with optional
-shared context, and get one result per task. Tasks for one agent are sequential;
-tasks for different agents can run in parallel. Children cannot delegate again
-or schedule a wake-up. Their progress and token usage are reported on the
-parent run. A child uses its configured model when available, otherwise it
-inherits the caller's model.
+In both runtimes, `spawn_agent` delegates up to four tasks with optional shared
+context and returns one result per task. Select an existing agent by ID or name,
+or omit both to use the current agent. Every child uses the parent session's
+model, reasoning effort and context window for the current turn. If you switch
+models between turns, the next turn's children use the new model. Each child
+keeps the selected agent's identity. Browser agents use their own workspaces,
+while sandbox agents share the server filesystem.
+
+Tasks for one agent run sequentially. Tasks for different agents can run in
+parallel. Children cannot delegate again or schedule a wake-up. Their progress
+and token usage are reported on the parent run.
 
 | Capability | Browser runtime | Sandbox runtime |
 | --- | --- | --- |
@@ -121,10 +125,11 @@ the parent cancels its in-flight children. A server restart is not a checkpoint
 for in-flight children; persisted scheduled parent wake-ups can resume.
 
 Sandbox delegation requires **agent run protocol 5**. Update and restart
-`cherry-sandbox` when upgrading the frontend. On Sandbox runs, the caller's
-model credentials and configured profiles for eligible delegates are sent to
-the selected server over the same authenticated run connection. They are stored
-with durable resume state (mode `0600`) and are not part of the agent prompt.
+`cherry-sandbox` when upgrading the frontend. The browser sends the
+session's model credentials to the selected server over the authenticated run
+connection. The server stores them with durable resume state (mode `0600`)
+and keeps them out of agent prompts. The delegation roster contains only
+agent IDs, names and identities.
 
 ### E2B Cloud
 

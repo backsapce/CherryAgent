@@ -2885,13 +2885,14 @@ test('stop during continuation attachment preparation cannot resurrect the run',
   }
 });
 
-function delegationModel(handler) {
+function delegationModel(parentReply, childReply) {
   const usage = {
     inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
     outputTokens: { total: 1, text: 1, reasoning: 0 },
   };
   return new MockLanguageModelV3({
     doStream: async (options) => {
+      const handler = options.tools.some(({ name }) => name === 'spawn_agent') ? parentReply : childReply;
       const reply = await handler(options);
       const chunks = typeof reply === 'string'
         ? [
@@ -2922,19 +2923,19 @@ function delegateRunInput() {
     sandboxToolConfig: {
       disabledTools: ['web_fetch'],
       delegates: [
-        { id: 'agent-child', name: 'Child', agentIdentity: 'Child identity', modelConfig: { provider: 'openai', model: 'child', apiKey: 'child-secret' } },
+        { id: 'agent-child', name: 'Child', agentIdentity: 'Child identity' },
       ],
     },
   };
 }
 
-test('sandbox delegation runs on the server with child profile, identity, progress and usage', async () => {
+test('sandbox delegation uses the parent model and keeps child identity, progress and usage', async () => {
   const runsDir = mkdtempSync(join(tmpdir(), 'cherry-spawn-'));
   try {
     const createdModels = [];
     let childRequests = 0;
     let parentRequests = 0;
-    const parent = delegationModel(({ tools }) => {
+    const sessionModel = delegationModel(({ tools }) => {
       assert.ok(tools.some((tool) => tool.name === 'spawn_agent'));
       assert.ok(!tools.some((tool) => tool.name === 'web_fetch'));
       return ++parentRequests === 1 ? {
@@ -2943,8 +2944,7 @@ test('sandbox delegation runs on the server with child profile, identity, progre
           { task: 'inspect safely', agent_name: 'Child' },
         ] },
       } : 'parent done';
-    });
-    const child = delegationModel(({ prompt, tools }) => {
+    }, ({ prompt, tools }) => {
       const serialized = JSON.stringify(prompt);
       assert.match(serialized, /Child identity/);
       assert.match(serialized, /shared notes/);
@@ -2956,13 +2956,17 @@ test('sandbox delegation runs on the server with child profile, identity, progre
         : (assert.match(serialized, /Command blocked by sandbox policy/), 'child done');
     });
     const manager = createManager(runsDir, {
-      createModel: ({ model }) => { createdModels.push(model); return model === 'parent' ? parent : child; },
+      createModel: ({ model }) => { createdModels.push(model); return sessionModel; },
       validateCommand: () => ({ blocked: true }),
       execCommand: () => assert.fail('A delegated command bypassed policy'),
     });
-    const started = await manager.start(delegateRunInput());
+    const input = delegateRunInput();
+    // Older protocol 5 clients sent credentials for each eligible delegate.
+    input.sandboxToolConfig.delegates[0].modelConfig = { provider: 'openai', model: 'child', apiKey: 'child-secret' };
+    const started = await manager.start(input);
     const final = await waitForRunStatus(manager, started.id, 'idle');
-    assert.deepEqual(createdModels, ['parent', 'child']);
+    assert.deepEqual(createdModels, ['parent']);
+    assert.doesNotMatch(readFileSync(join(runsDir, `${started.id}.json`), 'utf8'), /child-secret/);
     assert.equal(final.result.content, 'parent done');
     const [spawn] = final.result.toolCalls;
     assert.match(spawn.result, /Missing failed: Agent not found: Missing[\s\S]*Child \(agent-child\) completed\.[\s\S]*child done/);
@@ -2970,6 +2974,49 @@ test('sandbox delegation runs on the server with child profile, identity, progre
     assert.ok(final.events.some((event) => event.type === 'tool-status'
       && event.toolName === 'spawn_agent' && /\[Child\] finished/.test(event.terminalOutput || '')));
     assert.doesNotMatch(JSON.stringify(final), /child-secret|parent-secret/);
+  } finally {
+    rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test('sandbox delegates follow the current model after a restart and a session model switch', async () => {
+  const runsDir = mkdtempSync(join(tmpdir(), 'cherry-spawn-resume-'));
+  try {
+    const input = delegateRunInput();
+    const calls = [];
+    const options = {
+      createModel: ({ reasoningEffort }) => ({ reasoningEffort }),
+      async runAgent({ agentId, languageModel, provider, model, contextWindow, dispatchTool }) {
+        calls.push({ agentId, languageModel, provider, model, contextWindow });
+        if (agentId === input.agentId) {
+          await dispatchTool('spawn_agent', { task: 'next', agent_name: 'Child' }, { agentId });
+        }
+        return { content: 'done' };
+      },
+    };
+    const first = createManager(runsDir, options);
+    const started = await first.start(input);
+    await waitForRunStatus(first, started.id, 'idle');
+    const path = join(runsDir, `${started.id}.json`);
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    saved.resume.input.sandboxToolConfig.delegates[0].modelConfig = {
+      provider: 'openai', model: 'old-default', apiKey: 'old-secret', reasoningEffort: 'low',
+    };
+    writeFileSync(path, JSON.stringify(saved));
+
+    const second = createManager(runsDir, options);
+    await second.continue({
+      runId: started.id, message: 'next', userMessageCount: 2,
+      modelConfig: { provider: 'anthropic', model: 'new', apiKey: 'new-secret', contextWindow: 80_000, reasoningEffort: 'high' },
+    });
+    await waitForRunStatus(second, started.id, 'idle');
+    assert.deepEqual(calls.map(({ model }) => model), ['parent', 'parent', 'new', 'new']);
+    assert.equal(calls[3].languageModel, calls[2].languageModel);
+    assert.deepEqual(calls[3], {
+      agentId: 'agent-child', provider: 'anthropic', model: 'new', contextWindow: 80_000,
+      languageModel: { reasoningEffort: 'high' },
+    });
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /old-secret/);
   } finally {
     rmSync(runsDir, { recursive: true, force: true });
   }
@@ -3011,10 +3058,9 @@ test('aborting the durable parent aborts its child and does not start queued sib
     const childStarted = deferred();
     const childAborted = deferred();
     let childRequests = 0;
-    const parent = delegationModel(() => ({ name: 'spawn_agent', args: {
+    const sessionModel = delegationModel(() => ({ name: 'spawn_agent', args: {
       tasks: [{ task: 'first', agent_name: 'Child' }, { task: 'queued', agent_name: 'Child' }],
-    } }));
-    const child = delegationModel(({ abortSignal }) => {
+    } }), ({ abortSignal }) => {
       childRequests += 1;
       return new Promise((_resolve, reject) => {
         abortSignal.addEventListener('abort', () => {
@@ -3024,7 +3070,7 @@ test('aborting the durable parent aborts its child and does not start queued sib
         childStarted.resolve();
       });
     });
-    const manager = createManager(runsDir, { createModel: ({ model }) => model === 'parent' ? parent : child });
+    const manager = createManager(runsDir, { createModel: () => sessionModel });
     const started = await manager.start(delegateRunInput());
     await childStarted.promise;
     await manager.abort(started.id);

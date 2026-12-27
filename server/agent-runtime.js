@@ -517,7 +517,12 @@ export function createAgentRunManager({
         const searchConfig = normalizeRuntimeSearchConfig(input.searchConfig);
         const runtimeContext = normalizeRuntimeContext(input.runtimeContext);
         const disabled = new Set(input.sandboxToolConfig?.disabledTools || []);
-        const languageModel = await createModel(modelConfig);
+        const turnModel = {
+          languageModel: await createModel(modelConfig),
+          provider: modelConfig.provider,
+          model: modelConfig.model,
+          contextWindow: modelConfig.contextWindow || undefined,
+        };
         throwIfRunCancelled(run);
         const coalescer = createDeltaCoalescer(run, turnNumber);
         const activityWatchdog = createActivityWatchdog(idleTimeoutMs, (error) => {
@@ -546,17 +551,11 @@ export function createAgentRunManager({
         };
         const spawn = (args, context) => spawnAgents(args, context, {
           agents: roster,
-          async runAgent(agent, options) {
-            options.signal?.throwIfAborted();
-            const childModel = agent.modelConfig || modelConfig;
-            const childLanguageModel = agent.modelConfig ? await createModel(childModel) : languageModel;
+          runAgent(agent, options) {
             options.signal?.throwIfAborted();
             return runAgent({
               ...options,
-              languageModel: childLanguageModel,
-              provider: childModel.provider,
-              model: childModel.model,
-              contextWindow: childModel.contextWindow || undefined,
+              ...turnModel,
               runtimeMode: 'sandbox',
               runtimeContext: {
                 ...runtimeContext,
@@ -586,12 +585,9 @@ export function createAgentRunManager({
               messages: runtimeMessages,
               systemPrompt: input.systemPrompt || '',
               agentId: input.agentId || null,
-              provider: modelConfig.provider,
-              model: modelConfig.model,
-              contextWindow: modelConfig.contextWindow || undefined,
+              ...turnModel,
               maxRounds: input.maxRounds,
               signal: run.controller.signal,
-              languageModel,
               runtimeContext,
               toolSchemas,
               dispatchTool: dispatchTurnTool,
@@ -721,8 +717,8 @@ export function createAgentRunManager({
   };
   resumePersistedWaitingRuns();
 
-  const start = (input) => {
-    validateRunInput(input);
+  const start = (request) => {
+    const input = normalizeRunInput(request);
     const sessionId = String(input.sessionId);
     const id = input.runId ? String(input.runId) : `run-${randomUUID()}`;
     pruneCancelledRunIds();
@@ -1575,25 +1571,28 @@ function getRuntimeToolSchemas({ disabled, searchConfig, agentId, delegated = fa
   ));
 }
 
-function validateSandboxToolConfig(config, invalid) {
-  if (config == null) return;
+function normalizeSandboxToolConfig(config) {
+  if (config == null) return null;
   if (!Array.isArray(config.disabledTools) || config.disabledTools.length > 128
       || !config.disabledTools.every((name) => typeof name === 'string' && name.length <= 128)
       || !Array.isArray(config.delegates) || config.delegates.length > MAX_SANDBOX_DELEGATES
       || Buffer.byteLength(JSON.stringify(config)) > MAX_SANDBOX_TOOL_CONFIG_BYTES) {
-    invalid('Invalid or oversized sandbox tool configuration.');
+    invalidRunInput('Invalid or oversized sandbox tool configuration.');
   }
   const ids = new Set();
+  const delegates = [];
   for (const agent of config.delegates) {
     if (typeof agent?.id !== 'string' || !agent.id || agent.id.length > 128 || ids.has(agent.id)
         || typeof agent.name !== 'string' || !agent.name || agent.name.length > 256
         || (agent.agentIdentity != null && (typeof agent.agentIdentity !== 'string'
-          || Buffer.byteLength(agent.agentIdentity) > MAX_DELEGATE_IDENTITY_BYTES))
-        || (agent.modelConfig != null && !isCompleteModelConfig(agent.modelConfig))) {
-      invalid('Invalid sandbox delegate configuration.');
+          || Buffer.byteLength(agent.agentIdentity) > MAX_DELEGATE_IDENTITY_BYTES))) {
+      invalidRunInput('Invalid sandbox delegate configuration.');
     }
     ids.add(agent.id);
+    // Older clients and snapshots included model credentials for each delegate.
+    delegates.push({ id: agent.id, name: agent.name, agentIdentity: agent.agentIdentity });
   }
+  return { disabledTools: config.disabledTools, delegates };
 }
 
 function isCompleteModelConfig(model) {
@@ -1606,7 +1605,7 @@ function invalidRunInput(message) {
   throw error;
 }
 
-function validateRunInput(input) {
+function normalizeRunInput(input) {
   // Validation failures map to the HTTP-shaped 400 the previous REST route
   // returned; the WebSocket reply layer forwards numeric codes verbatim.
   const invalid = invalidRunInput;
@@ -1633,8 +1632,8 @@ function validateRunInput(input) {
     invalid(`Message content exceeds ${MAX_MESSAGES_CONTENT_BYTES} bytes in total.`);
   }
   if (!isCompleteModelConfig(input.modelConfig)) invalid('A complete modelConfig is required.');
-  validateSandboxToolConfig(input.sandboxToolConfig, invalid);
   validateRuntimeFiles(input.runtimeContext?.sandboxFiles);
+  return { ...input, sandboxToolConfig: normalizeSandboxToolConfig(input.sandboxToolConfig) };
 }
 
 /** Apply the browser's refreshed execution settings without changing history. */
@@ -1642,12 +1641,14 @@ function applyContinueOverrides(input, continuation) {
   if (continuation.modelConfig !== undefined && !isCompleteModelConfig(continuation.modelConfig)) {
     invalidRunInput('A complete modelConfig is required.');
   }
-  validateSandboxToolConfig(continuation.sandboxToolConfig, invalidRunInput);
   if (continuation.systemPrompt !== undefined && (typeof continuation.systemPrompt !== 'string'
       || Buffer.byteLength(continuation.systemPrompt) > MAX_RUNTIME_FILE_BYTES)) {
     invalidRunInput('Invalid continuation system prompt.');
   }
-  for (const key of ['modelConfig', 'searchConfig', 'sandboxToolConfig', 'systemPrompt']) {
+  if (continuation.sandboxToolConfig !== undefined) {
+    input.sandboxToolConfig = normalizeSandboxToolConfig(continuation.sandboxToolConfig);
+  }
+  for (const key of ['modelConfig', 'searchConfig', 'systemPrompt']) {
     if (Object.prototype.hasOwnProperty.call(continuation, key)) input[key] = continuation[key];
   }
 }
@@ -1848,6 +1849,10 @@ function loadPersistedRuns(runsDir, runs, { retentionMs = DEFAULT_RUN_RETENTION_
       const resumable = canResumeWaitingRun(saved);
       const interruptedByRestart = ['running', 'waiting'].includes(saved.status) && !resumable;
       const keepResume = resumable || (saved.status === 'idle' && saved.resume);
+      if (keepResume && saved.resume.input?.sandboxToolConfig) {
+        const { input } = saved.resume;
+        input.sandboxToolConfig = normalizeSandboxToolConfig(input.sandboxToolConfig);
+      }
       runs.set(saved.id, {
         ...saved,
         resume: keepResume ? saved.resume : null,

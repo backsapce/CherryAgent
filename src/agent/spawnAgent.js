@@ -6,7 +6,7 @@ export const MAX_DELEGATE_IDENTITY_BYTES = 256 * 1024;
 
 export const SPAWN_AGENT_TOOL = {
   name: 'spawn_agent',
-  description: 'Run one or more focused tasks as existing agents and return one result per task; a failed task never cancels or hides its siblings. Tasks assigned to the same agent run sequentially; tasks assigned to different agents run in parallel. With no agent_id or agent_name, use the current agent. Each agent uses its configured model profile when available, otherwise the caller profile. This tool cannot create new agents. For related tasks use one call with shared_context so they share a prompt prefix.',
+  description: 'Run one or more focused tasks as existing agents and return one result per task. A failed task never cancels or hides its siblings. Tasks assigned to the same agent run sequentially. Tasks assigned to different agents run in parallel. With no agent_id or agent_name, use the current agent. All tasks use the current session model and reasoning effort, even when another agent is selected. This tool cannot create new agents. For related tasks use one call with shared_context so they share a prompt prefix.',
   parameters: {
     type: 'object',
     properties: {

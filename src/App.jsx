@@ -1829,8 +1829,6 @@ function App() {
         const sandboxToolConfig = opts.resumeRunId ? null : await prepareSandboxToolConfig({
           agentId: sessionAgentId,
           sandboxUrl,
-          llmProfileId,
-          reasoningEffort: remoteModelConfig.reasoningEffort,
           signal: run.controller.signal,
         });
         assertRunActive();

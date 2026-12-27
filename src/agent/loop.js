@@ -211,7 +211,7 @@ export async function runAgentLoop(opts) {
       estimatedInputTokens: packed.estimatedTokens,
     });
     const model = await (opts.languageModel || llm.getLanguageModel(opts.llmProfileId));
-    const tools = createAgentTools(schemas, toolContext, emit);
+    const tools = createAgentTools(schemas, toolContext, emit, model);
     const modelHistory = packed.modelMessages;
     const streamOptions = {
       model,
@@ -397,7 +397,7 @@ function hasMeaningfulAgentOutput(state) {
   );
 }
 
-function createAgentTools(schemas, toolContext, emit) {
+function createAgentTools(schemas, toolContext, emit, languageModel) {
   // AI SDK may start multiple execute functions at once. Serializing here
   // protects mutating workspace tools while still letting the SDK preserve its
   // native multi-step tool protocol.
@@ -414,7 +414,8 @@ function createAgentTools(schemas, toolContext, emit) {
           toolName: schema.name,
           input,
           signal: execution.abortSignal || toolContext.signal,
-          toolContext,
+          // Give delegation the exact model resolved for this turn, including reasoning effort.
+          toolContext: schema.name === 'spawn_agent' ? { ...toolContext, languageModel } : toolContext,
           emit,
         });
         // A wake-up is a terminal control action, not a workspace mutation. It
