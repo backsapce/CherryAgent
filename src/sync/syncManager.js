@@ -1,4 +1,5 @@
 import config from '../config/config.js';
+import { compareSessionVersions, sessionDataChanged } from '../sessionRefresh.js';
 import { isDefaultAgentIdentity } from '../agents/agents.js';
 import { cloudSessionId, normalizeSessionArchive, notifyCloudFilesChanged, sessionArchivePolicy } from './sessionCloud.js';
 import { randomId } from '../utils/misc.js';
@@ -6,12 +7,12 @@ import {
   deleteEmptyPathTree,
   deletePath,
   deletePathNonRecursive,
+  fillEmptySessionFile,
   hashBlob,
   listOpfsFiles,
   pathFileExists,
   readPathBlob,
   readPathBytes,
-  readPathText,
   registerOpfsSyncHook,
   withDirectoryHandleCache,
   withSessionFileLock,
@@ -20,7 +21,7 @@ import {
   writePathText,
 } from '../vfs/opfs.js';
 import { compressSessionBody, expandSessionBody, isCompressedSessionBody } from '../vfs/sessionCompression.js';
-import { chunkFileName, fingerprintString, mergeArchivedView, parseHotFileBody } from '../vfs/sessionArchive.js';
+import { chunkFileName, parseHotFileBody } from '../vfs/sessionArchive.js';
 import {
   createS3Backend,
   isConditionalRequestUnsupported,
@@ -32,9 +33,6 @@ import { normalizeProviderConfig, normalizeProviderPreset } from './providerPres
 import {
   formatStructuredContent,
   isStructuredPath,
-  mergeSessionMessages,
-  mergeStructuredThreeWay,
-  mergeStructuredUpdates,
   parseStructuredContent,
   readStructuredUpdate,
   createStructuredUpdate,
@@ -80,7 +78,6 @@ const MAX_CONCURRENT_HASHES = 8;
 const CONSTRAINED_MAX_CONCURRENT_HASHES = 4;
 const MAX_CONCURRENT_HASH_BYTES = 48 * 1024 * 1024;
 const CONSTRAINED_MAX_CONCURRENT_HASH_BYTES = 20 * 1024 * 1024;
-const MAX_CONCURRENT_LOCAL_OPERATIONS = 8;
 const SHARD_ATTEMPT_ID_HEX_LENGTH = 16;
 
 let unsubscribeHook = null;
@@ -105,6 +102,7 @@ const structuredBaseLegacyNamespaces = new Map();
 const structuredBasePathCache = new Map();
 const conditionalDeleteCapabilities = new Map();
 const persistedStateSnapshots = new WeakMap();
+const resolvedSessionIndexes = new WeakMap();
 let syncBackendFactory = createS3Backend;
 
 function isMissingLocalPathError(error) {
@@ -184,8 +182,7 @@ export function subscribeSyncStatus(listener) {
   return () => statusListeners.delete(listener);
 }
 
-// Manual sync already displays the result. Distinguish backed-up edits
-// from races that simply deferred work without logging private file names.
+// Keep private file names out of the progress summary.
 function recordConflict(stats, reason, count = 1) {
   if (!count) return;
   stats.conflicts += count;
@@ -204,6 +201,7 @@ function statsChangedLocal(stats) {
 
 export function syncResultChangedLocal(result) {
   if (!result || result === true) return false;
+  if (result.localChanged) return true;
   if (result.pulled || result.pushed) {
     return statsChangedLocal(result.pulled) || statsChangedLocal(result.pushed);
   }
@@ -268,31 +266,17 @@ function hashByteBudget() {
     : MAX_CONCURRENT_HASH_BYTES;
 }
 
-// Worker count for OPFS-only probes (handle lookups, existence checks): these
-// are cheap IPC waits, so more of them can be in flight than network payloads.
-function localOperationConcurrency() {
-  return Math.min(MAX_CONCURRENT_LOCAL_OPERATIONS, Math.max(4, hardwareCores()));
-}
-
 function remoteTransferSize(entry = {}) {
   if (!entry.structured) {
     return entry.size == null ? VERY_LARGE_FILE_BYTES : (Number(entry.size) || 0);
   }
   const candidates = structuredCandidateEntries(entry);
-  const seenBases = new Set();
   let total = 0;
   for (const candidate of candidates) {
     if (!candidate.payloadHash || !Number.isSafeInteger(Number(candidate.payloadSize))) {
       return VERY_LARGE_FILE_BYTES;
     }
     total += Number(candidate.payloadSize);
-    if (candidate.baseYjsKey && !seenBases.has(candidate.baseYjsKey)) {
-      if (!candidate.basePayloadHash || !Number.isSafeInteger(Number(candidate.basePayloadSize))) {
-        return VERY_LARGE_FILE_BYTES;
-      }
-      seenBases.add(candidate.baseYjsKey);
-      total += Number(candidate.basePayloadSize);
-    }
     if (total >= VERY_LARGE_FILE_BYTES) return total;
   }
   return total;
@@ -483,25 +467,6 @@ async function structuredBaseCandidatePaths(path, syncConfig) {
   ]);
 }
 
-/**
- * Which of `paths` already have a structured sync base on disk. Probing only
- * resolves file handles (no content read) and runs the lookups concurrently:
- * done one path at a time inside the pull loop, each JSON/YAML file costs a
- * multi-round-trip OPFS walk on mobile and the scan sits at 100% meanwhile.
- */
-async function collectStructuredBasePresence(paths, syncConfig) {
-  const present = new Set();
-  await mapWithConcurrency(paths, async (path) => {
-    for (const basePath of await structuredBaseCandidatePaths(path, syncConfig)) {
-      if (await pathFileExists(basePath)) {
-        present.add(path);
-        return;
-      }
-    }
-  }, localOperationConcurrency());
-  return present;
-}
-
 function isSafeSyncPath(path) {
   if (typeof path !== 'string' || !path || path !== normalizeSyncPath(path)) return false;
   if ([...path].some((character) => {
@@ -537,6 +502,13 @@ function agentIdFromWorkspaceRootPath(path) {
 
 function isSessionMessagesPath(path) {
   return Boolean(sessionIdFromMessagesPath(path));
+}
+
+// The app never writes a zero-byte session index, body or gzip chunk. An
+// interrupted first write is still a real file for the pre-write race check,
+// but has no local contents to merge, back up as a conflict, or publish.
+function isEmptySessionFile(path, entry) {
+  return entry?.size === 0 && (path === 'session.json' || Boolean(cloudSessionId(path)));
 }
 
 function isAgentWorkspacePath(path) {
@@ -1025,7 +997,11 @@ function assertSyncConfigured(syncConfig) {
 async function readJsonPath(path, fallback) {
   let text;
   try {
-    text = await readPathText(path);
+    const file = await readPathBlob(path);
+    // A newly created OPFS file is zero bytes until its first close().
+    // Preserve strict validation of every nonempty state or index.
+    if (file.size === 0) return fallback;
+    text = await file.text();
   } catch (error) {
     if (isMissingLocalPathError(error)) return fallback;
     throw error;
@@ -1327,10 +1303,12 @@ function rememberRestoredPaths(paths, { compression = false } = {}) {
     .catch((err) => console.warn('Failed to record local restore for sync:', err));
 }
 
-function shouldRestoreLocalOverDeletedAncestor(localEntry, previous) {
-  if (!localEntry) return false;
-  if (!previous || previous.deleted) return true;
-  return Boolean(previous.hash && previous.hash !== localEntry.hash);
+function localEditWinsDeletion(path, localEntry, previous, deletion) {
+  if (!localEntry || isEmptySessionFile(path, localEntry) || !localChangedSinceState(localEntry, previous)) return false;
+  // A file recreated after observing this deletion is causally newer, even
+  // when the deleting device had a fast clock.
+  if (previous?.deleted && previous.remoteDeleted) return true;
+  return !localEntry.lastModified || localEntry.lastModified > manifestEntryTime(deletion);
 }
 
 function restoreLocalChangedPathsOverDeletedAncestors(
@@ -1346,7 +1324,7 @@ function restoreLocalChangedPathsOverDeletedAncestors(
     const remoteDeletion = findDeletedAncestor(manifestFiles, path, true);
     const hasLocalDeletedAncestor = Boolean(localDeletion);
     const hasRemoteDeletedAncestor = Boolean(remoteDeletion);
-    const restoreRemote = hasRemoteDeletedAncestor && shouldRestoreLocalOverDeletedAncestor(localEntry, previous);
+    const restoreRemote = hasRemoteDeletedAncestor && localEditWinsDeletion(path, localEntry, previous, remoteDeletion.entry);
 
     if (!hasLocalDeletedAncestor && !restoreRemote) continue;
 
@@ -1455,32 +1433,7 @@ async function hashBytes(bytes) {
   return toHex(new Uint8Array(digest));
 }
 
-function truncateUtf8(value, maxBytes) {
-  let result = '';
-  let used = 0;
-  for (const character of String(value || '')) {
-    const bytes = new TextEncoder().encode(character).byteLength;
-    if (used + bytes > maxBytes) break;
-    result += character;
-    used += bytes;
-  }
-  return result;
-}
-
-function safeConflictBasename(value) {
-  let result = '';
-  for (const character of truncateUtf8(value, 96)) {
-    const code = character.codePointAt(0);
-    result += code <= 0x1f || code === 0x7f || character === '/' || character === '\\'
-      ? '_'
-      : character;
-  }
-  return result || 'file';
-}
-
-// Never discard a tracked edit, even if the user reset it to the template.
-// The caller still verifies the remote object and rechecks the local hash
-// immediately before applying it.
+// A freshly generated identity on a new device is not a user edit.
 async function isUntrackedIdentityTemplate(path, localEntry, previous) {
   if (previous || localEntry.size > 8192) return false;
   const id = /^workspace\/([^/]+)\/AGENTS\.md$/.exec(path)?.[1];
@@ -1498,18 +1451,6 @@ async function isUntrackedIdentityTemplate(path, localEntry, previous) {
   return isDefaultAgentIdentity(id, agent.name, text);
 }
 
-async function rawConflictPath(path, localEntry, remoteEntry) {
-  const signature = new TextEncoder().encode([
-    path,
-    localEntry?.hash || '',
-    remoteEntry?.hash || '',
-    remoteEntryFingerprint(remoteEntry),
-  ].join('\u0000'));
-  const digest = await hashBytes(signature);
-  const basename = safeConflictBasename(path.split('/').at(-1) || 'file');
-  return `files/Sync Conflicts/${digest.slice(0, 20)}-${basename}`;
-}
-
 function structuredPayloadReadLimit(payloadSize) {
   if (payloadSize == null) return MAX_REMOTE_PAYLOAD_BYTES;
   const declaredSize = Number(payloadSize);
@@ -1517,34 +1458,25 @@ function structuredPayloadReadLimit(payloadSize) {
   return Math.min(MAX_REMOTE_PAYLOAD_BYTES, declaredSize);
 }
 
-async function readStructuredBase(path, syncConfig, cloud) {
-  if (cloud) {
-    const file = await cloudFile(syncBackendFactory(syncConfig), syncConfig, path, cloud);
-    return JSON.parse(await file.text());
-  }
-  const canonicalPath = await structuredBasePath(path, syncConfig);
-  for (const basePath of await structuredBaseCandidatePaths(path, syncConfig)) {
+// The last list only helps identify untouched rows. If this optional cache
+// is incomplete, compare the two valid current lists directly. Invalid
+// primary files and remote integrity errors still stop the operation.
+async function readPreviousSessionIndex(syncConfig) {
+  for (const path of await structuredBaseCandidatePaths('session.json', syncConfig)) {
     let bytes;
     try {
-      bytes = await readPathBytes(basePath);
+      bytes = await readPathBytes(path);
     } catch (error) {
       if (isMissingLocalPathError(error)) continue;
       throw error;
     }
+    if (!bytes.byteLength) continue;
     try {
-      const data = readStructuredUpdate(bytes);
-      if (basePath !== canonicalPath) {
-        await writePathBytes(canonicalPath, bytes, { internal: true });
-        await deletePath(basePath, { internal: true });
-      }
-      return data;
-    } catch (error) {
-      throw new Error(`The structured sync base for ${path} is corrupt; it was left untouched.`, {
-        cause: error,
-      });
-    }
+      const rows = readStructuredUpdate(bytes);
+      if (Array.isArray(rows) && rows.every((item) => item?.id != null)) return rows;
+    } catch { /* An interrupted cache write is recoverable. */ }
   }
-  return undefined;
+  return [];
 }
 
 async function writeStructuredBase(path, data, syncConfig) {
@@ -1563,14 +1495,15 @@ async function deleteStructuredBase(path, syncConfig) {
 
 function makeDeleteEntry(previous = {}, revisionBy = null) {
   const previousRevision = entryRevision(previous);
+  const deletedAt = previous.deletedAt || nowIso();
   const revision = previous.deleted && previousRevision > 0
     ? previousRevision
     : nextEntryRevision(previous);
   return {
     deleted: true,
     ...(previous.cloud ? { cloud: undefined } : {}),
-    deletedAt: previous.deletedAt || nowIso(),
-    updatedAt: nowIso(),
+    deletedAt,
+    updatedAt: deletedAt,
     hash: previous.hash || null,
     revision,
     revisionBy: previous.deleted && previousRevision > 0
@@ -2348,10 +2281,19 @@ function usesShardedManifest(syncConfig = {}) {
 }
 
 function manifestEntryTime(entry = {}) {
-  const values = [entry.updatedAt, entry.deletedAt]
-    .map((value) => Date.parse(value || 0))
-    .filter(Number.isFinite);
-  return values.length ? Math.max(...values) : 0;
+  const value = entry.deleted ? entry.deletedAt || entry.updatedAt : entry.updatedAt;
+  return (typeof value === 'number' ? value : Date.parse(value)) || 0;
+}
+
+// Causally superseded shards have already been filtered out. Concurrent
+// writes from independent devices are ordered by edit time. Revisions and
+// writer IDs provide deterministic tie breakers, including legacy entries.
+function compareFileVersions(left, right, leftId = '', rightId = '') {
+  if (!left.restored && !right.restored && !(left.deleted && right.deleted)) {
+    const time = manifestEntryTime(left) - manifestEntryTime(right);
+    if (time) return time;
+  }
+  return compareEntryVersions(left, right, leftId, rightId);
 }
 
 function compareEntryVersions(left = {}, right = {}, leftFallback = '', rightFallback = '') {
@@ -2442,10 +2384,12 @@ function mergeRemoteManifests(sources, syncConfig) {
         throw new Error(`Merged remote sync manifest exceeds the ${MAX_MANIFEST_FILES} file limit.`);
       }
       const shouldReplace = !previous
-        || compareEntryVersions(entry, previous, id, previousOwner) > 0;
+        || compareFileVersions(entry, previous, id, previousOwner) > 0;
       const winner = shouldReplace ? { ...entry } : { ...previous };
       const winnerOwner = shouldReplace ? id : previousOwner;
-      if (winner.structured && !winner.deleted) {
+      // Only the session list contains multiple independent conversations.
+      // Every other file has exactly one winning payload.
+      if (path === 'session.json' && winner.structured && !winner.deleted) {
         const candidates = mergeStructuredCandidateLists(previous, entry);
         if (candidates.length > 1) winner.structuredCandidates = candidates;
         else delete winner.structuredCandidates;
@@ -2465,7 +2409,7 @@ function mergeRemoteManifests(sources, syncConfig) {
     .filter(([, entry]) => entry && !entry.deleted && !entry.restored)
     .map(([path, entry]) => ({ path, entry, owner: owners.get(path) || '' }))
     .sort((left, right) => {
-      const versionOrder = compareEntryVersions(
+      const versionOrder = compareFileVersions(
         right.entry,
         left.entry,
         `${right.owner}\u0000${right.path}`,
@@ -2705,6 +2649,7 @@ async function loadShardedRemoteManifest(backend, syncConfig, state) {
         : []),
     ];
   const manifest = mergeRemoteManifests(sources, syncConfig);
+  if (sources.length > 1) await selectShardSessionFiles(backend, syncConfig, sources, manifest);
   const maximalVersionedShards = maximalSources.filter((source) => source.manifest.shardMeta);
   // Physical shard cleanup is not a causal event. Carry every observed dot
   // forward even after its object disappears so a delayed old PUT remains
@@ -3145,19 +3090,6 @@ function duplicateRemotePayloadKeys(manifest, syncConfig) {
           candidate.yjsKey
         )
       );
-      if (candidate.baseYjsKey) {
-        add(
-          candidate.baseYjsKey,
-          candidate.basePayloadSize,
-          matchesContentAddressedKey(
-            syncConfig,
-            'yjs',
-            path,
-            candidate.basePayloadHash || candidate.baseHash,
-            candidate.baseYjsKey
-          )
-        );
-      }
     }
   }
   let retainedBytes = 0;
@@ -3200,53 +3132,69 @@ async function readRemotePayload(backend, key, maxBytes, cache = null, cacheable
   }
 }
 
-function mixedSessionBodyExpander(path, heads, bases) {
-  if (!isSessionMessagesPath(path) || !heads.some(Array.isArray) || heads.every(Array.isArray)) return null;
-  // shortcut: verify against bare histories until sync can associate chunk versions with individual heads.
-  const bareHistories = [...heads, ...bases].filter(Array.isArray);
-  return (body) => {
-    if (body === undefined || Array.isArray(body)) return body;
-    const envelope = parseHotFileBody(body);
-    if (envelope && envelope.chunks.length === (body.chunks?.length ?? 0)) {
-      for (const history of bareHistories) {
-        let end = 0;
-        const verified = envelope.chunks.every(({ count, index, fingerprint }, position) => {
-          const start = end;
-          end += count;
-          return position === index && count > 0 && end <= history.length
-            && fingerprintString(JSON.stringify(history.slice(start, end))) === fingerprint;
-        });
-        if (verified) return mergeArchivedView([history.slice(0, end)], envelope.hotMessages);
+// Select complete records by ID. A newer edit to one conversation must not
+// erase conversations created on a different device. Explicit tombstones
+// are applied separately by pruneDeletedRecords.
+function selectSessionIndex(local, remote, { base = [], preferLocal = false, choices } = {}) {
+  if (!Array.isArray(local) || !Array.isArray(remote)) throw new Error('Invalid session index.');
+  const byId = (rows) => new Map(rows.map((row) => [String(row.id), row]));
+  const previous = byId(base);
+  const selected = byId(remote);
+  for (const row of local) {
+    const id = String(row.id);
+    const other = selected.get(id);
+    if (!other) {
+      selected.set(id, row);
+      continue;
+    }
+    if (choices?.has(id)) {
+      if (choices.get(id)) selected.set(id, row);
+      continue;
+    }
+    const initial = previous.get(id);
+    if (initial && !sessionDataChanged(row, initial)) continue;
+    const order = compareSessionVersions(row, other);
+    if ((initial && !sessionDataChanged(other, initial)) || order > 0 || (!order && preferLocal)) {
+      selected.set(id, row);
+    }
+  }
+  return [...selected.values()];
+}
+
+// Concurrent OSS shards are full snapshots. The newest *index file* can
+// contain an old version of any one session. Pin the body and every chunk
+// to the shard that supplied the winning row, even for unchanged chunks.
+async function selectShardSessionFiles(backend, syncConfig, sources, manifest) {
+  const index = manifest.files['session.json'];
+  const rowsByKey = new Map();
+  const selected = new Map();
+  if (index?.structuredCandidates?.length) {
+    const snapshot = await readRemoteStructuredData(backend, syncConfig, 'session.json', index, null, null,
+      (rows, key) => rowsByKey.set(key, new Map(rows.map((row) => [String(row.id), row]))));
+    resolvedSessionIndexes.set(index, snapshot);
+    for (const row of snapshot.data) selected.set(String(row.id), row);
+  }
+  // Two shards can carry the same row but different messages. Use the hot
+  // file's edit time in that case, independent of unrelated list changes.
+  const chosen = new Map();
+  for (const { id: writer, manifest: shard } of sources) {
+    const rows = rowsByKey.get(shard.files['session.json']?.yjsKey);
+    for (const [path, entry] of Object.entries(shard.files)) {
+      const id = sessionIdFromMessagesPath(path);
+      if (!id || entry.deleted || entry.restored) continue;
+      if (selected.has(id) && sessionDataChanged(selected.get(id), rows?.get(id))) continue;
+      const previous = chosen.get(id);
+      if (!previous || compareFileVersions(entry, previous.entry, writer, previous.writer) > 0) {
+        chosen.set(id, { entry, writer, files: shard.files });
       }
     }
-    throw new Error(`Cannot safely resolve session archive conflict for ${path}: no matching archive prefix. Neither session body was replaced.`);
-  };
-}
-
-// Compression changes the representation only. Always merge the underlying
-// arrays/envelopes, including the common base, never the two gzip strings.
-async function mergeLocalStructuredData(path, base, local, remote, options) {
-  if (isSessionMessagesPath(path) && [base, local, remote].some(isCompressedSessionBody)) {
-    const merged = mergeExpandedData(path, await expandSessionBody(base),
-      await expandSessionBody(local), await expandSessionBody(remote), options);
-    return compressSessionBody(merged);
   }
-  return mergeExpandedData(path, base, local, remote, options);
-}
-
-function mergeExpandedData(path, base, local, remote, options) {
-  const expand = mixedSessionBodyExpander(path, [local, remote], [base]);
-  if (expand) {
-    // A trim can remove the archive altogether. If the archive side did not
-    // change, take the trim without needing to reconstruct the removed prefix.
-    const [bare, archived] = Array.isArray(local) ? [local, remote] : [remote, local];
-    if (base !== undefined && JSON.stringify(base) === JSON.stringify(archived)) return bare;
-    // A complete bare body does not depend on chunk transfers finishing here.
-    return mergeSessionMessages(expand(base), expand(local), expand(remote), options);
+  for (const [path, entry] of Object.entries(manifest.files)) {
+    const source = chosen.get(cloudSessionId(path))?.files[path];
+    if (!source || source.deleted || source.restored || entry.deleted || entry.restored) continue;
+    manifest.files[path] = { ...source };
   }
-  return base === undefined
-    ? mergeStructuredUpdates([createStructuredUpdate(remote), createStructuredUpdate(local)]).data
-    : mergeStructuredThreeWay(base, local, remote, options);
+  manifest.integrityVersion = manifestIntegrityVersion(manifest.files);
 }
 
 async function readRemoteStructuredData(
@@ -3255,10 +3203,16 @@ async function readRemoteStructuredData(
   path,
   entry,
   payloadReadCache = null,
-  cacheablePayloadKeys = null
+  cacheablePayloadKeys = null,
+  onIndex = null
 ) {
-  const candidates = structuredCandidateEntries(entry);
+  if (resolvedSessionIndexes.has(entry)) return resolvedSessionIndexes.get(entry);
+  let candidates = structuredCandidateEntries(entry);
   if (candidates.length === 0) return null;
+  // Older manifests may already carry multiple snapshots. Fetch only the
+  // newest one, even if a previous version or merge base has disappeared.
+  candidates.sort((left, right) => compareFileVersions(right, left, right.yjsKey, left.yjsKey));
+  if (path !== 'session.json') candidates = candidates.slice(0, 1);
   const declaredAggregateSize = candidates.reduce((total, candidate) => (
     total + (candidate.payloadHash && Number.isSafeInteger(Number(candidate.payloadSize))
       ? Number(candidate.payloadSize)
@@ -3311,121 +3265,20 @@ async function readRemoteStructuredData(
         throw new Error(`Remote structured object failed integrity validation: ${path}`);
       }
     }
-    return { candidate, update, data };
+    if (path === 'session.json') {
+      if (!Array.isArray(data)) throw new Error('Invalid session index.');
+      onIndex?.(data, candidate.yjsKey);
+    }
+    return data;
   // Structured candidate reads happen inside the file-level transfer pool.
   // Keeping each file's candidates sequential prevents nested pools from
   // multiplying the configured request/memory bound (for example 8 x 8).
   }, 1);
 
-  if (snapshots.length === 1) {
-    // Reject damaged gzip before it can replace a readable local session.
-    if (isSessionMessagesPath(path)) await expandSessionBody(snapshots[0].data, MAX_REMOTE_PAYLOAD_BYTES);
-    return { data: snapshots[0].data, candidateCount: 1 };
-  }
-
-  const bases = new Map();
-  for (const { candidate } of snapshots) {
-    if (!candidate.baseYjsKey) continue;
-    const signature = [
-      candidate.baseYjsKey,
-      candidate.baseHash || '',
-      candidate.basePayloadHash || '',
-      candidate.basePayloadSize ?? '',
-      candidate.baseSize ?? '',
-    ].join('\u0000');
-    if (bases.has(signature)) continue;
-    const remainingBytes = MAX_REMOTE_PAYLOAD_BYTES - downloadedBytes;
-    if (remainingBytes <= 0) {
-      throw new Error(`Remote structured payloads exceed the 512 MiB aggregate limit: ${path}`);
-    }
-    const baseReadLimit = Math.min(
-      structuredPayloadReadLimit(
-        candidate.basePayloadHash ? candidate.basePayloadSize : null
-      ),
-      remainingBytes
-    );
-    const baseUpdate = await readRemotePayload(
-      backend,
-      candidate.baseYjsKey,
-      baseReadLimit,
-      payloadReadCache,
-      cacheablePayloadKeys
-    );
-    if (!baseUpdate) throw new Error(`Remote structured merge base is missing: ${path}`);
-    if (Number(baseUpdate.byteLength) > baseReadLimit) {
-      throw new Error(`Remote structured merge base exceeds its download limit: ${path}`);
-    }
-    if (
-      candidate.basePayloadHash
-      && candidate.basePayloadSize != null
-      && Number(baseUpdate.byteLength) !== Number(candidate.basePayloadSize)
-    ) {
-      throw new Error(`Remote structured merge base size does not match its manifest: ${path}`);
-    }
-    downloadedBytes += Number(baseUpdate.byteLength) || 0;
-    if (downloadedBytes > MAX_REMOTE_PAYLOAD_BYTES) {
-      throw new Error(`Remote structured payloads exceed the 512 MiB aggregate limit: ${path}`);
-    }
-    if (
-      candidate.basePayloadHash
-      && await hashBytes(baseUpdate) !== candidate.basePayloadHash
-    ) {
-      throw new Error(`Remote structured encoded merge base failed integrity validation: ${path}`);
-    }
-    const baseData = readStructuredUpdate(baseUpdate);
-    const baseContent = formatStructuredContent(path, baseData);
-    const baseContentBytes = new TextEncoder().encode(baseContent);
-    if (
-      candidate.baseSize != null
-      && baseContentBytes.byteLength !== Number(candidate.baseSize)
-    ) {
-      throw new Error(`Remote structured merge base size does not match its manifest: ${path}`);
-    }
-    if (await hashBytes(baseContentBytes) !== candidate.baseHash) {
-      throw new Error(`Remote structured merge base failed integrity validation: ${path}`);
-    }
-    bases.set(signature, baseData);
-  }
-
-  // Integrity checks above cover the original wire representation. Expand
-  // concurrent shard heads and their respective bases only after validation.
-  const compressed = isSessionMessagesPath(path) && (
-    snapshots.some(({ data }) => isCompressedSessionBody(data))
-    || [...bases.values()].some(isCompressedSessionBody)
-  );
-  if (compressed) {
-    for (const snapshot of snapshots) {
-      if (!isCompressedSessionBody(snapshot.data)) continue;
-      snapshot.data = await expandSessionBody(snapshot.data, MAX_REMOTE_PAYLOAD_BYTES);
-      snapshot.update = createStructuredUpdate(snapshot.data);
-    }
-    for (const [key, base] of bases) bases.set(key, await expandSessionBody(base, MAX_REMOTE_PAYLOAD_BYTES));
-  }
-
-  // Begin with every full head so unchanged values inherited by one branch are
-  // not mistaken for deletions on another branch. Then replay each head's
-  // delta against its own immediate base. This preserves cross-branch fields
-  // while making explicit deletions survive even when candidates stalled on
-  // different logical revisions/bases.
-  const heads = snapshots.map(({ data }) => data);
-  const expand = mixedSessionBodyExpander(path, heads, bases.values());
-  let data = expand
-    ? heads.map(expand).reduce((local, remote) => mergeSessionMessages(undefined, local, remote))
-    : mergeStructuredUpdates(snapshots.map(({ update }) => update)).data;
-  for (const { candidate, data: candidateData } of snapshots) {
-    if (!candidate.baseYjsKey) continue;
-    const signature = [
-      candidate.baseYjsKey,
-      candidate.baseHash || '',
-      candidate.basePayloadHash || '',
-      candidate.basePayloadSize ?? '',
-      candidate.baseSize ?? '',
-    ].join('\u0000');
-    data = expand
-      ? mergeSessionMessages(expand(bases.get(signature)), data, expand(candidateData))
-      : mergeStructuredThreeWay(bases.get(signature), data, candidateData);
-  }
-  return { data: compressed ? await compressSessionBody(data) : data, candidateCount: snapshots.length };
+  if (isSessionMessagesPath(path)) await expandSessionBody(snapshots[0], MAX_REMOTE_PAYLOAD_BYTES);
+  // Candidates are newest first. On a timestamp tie retain the newer file.
+  const data = snapshots.reduce((latest, next) => selectSessionIndex(next, latest));
+  return { data, candidateCount: snapshots.length };
 }
 
 function localStateFields(entry) {
@@ -3504,7 +3357,8 @@ async function applyRemoteFile(
     if (!remoteSnapshot) return null;
     if (!(await localSnapshotStillCurrent(path, localEntry))) return { conflict: true };
 
-    const localRawData = localEntry ? parseStructuredContent(path, await localEntry.blob.text()) : undefined;
+    const localRawData = localEntry && !isEmptySessionFile(path, localEntry)
+      ? parseStructuredContent(path, await localEntry.blob.text()) : undefined;
     const remoteRawData = remoteSnapshot.data;
     const deletedLlmRecords = collectDeletedRecordIds(path, localRawData, remoteRawData);
     const remoteData = pruneDeletedRecords(
@@ -3516,43 +3370,31 @@ async function applyRemoteFile(
     );
     const remoteContent = formatStructuredContent(path, remoteData);
     const remoteHash = await hashBytes(new TextEncoder().encode(remoteContent));
-    const migratedRemote = migrateProjectedConfig(path, entry, remoteData, localRawData);
-    let finalSyncData = migratedRemote;
-    let merged = remoteSnapshot.candidateCount > 1;
-    if (localEntry && options.mergeLocal) {
-      const localData = pruneDeletedRecords(
-        path,
-        localRawData,
-        deletedSessionIds,
-        deletedAgentIds,
-        deletedLlmRecords
-      );
-      const baseData = await readStructuredBase(path, syncConfig, options.cloud);
-      finalSyncData = await mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
-        localUpdatedAt: localEntry.lastModified,
-        remoteUpdatedAt: Date.parse(entry.updatedAt || 0),
+    let finalSyncData = migrateProjectedConfig(path, entry, remoteData, localRawData);
+    if (path === 'session.json' && options.selectSessions) {
+      const localData = pruneDeletedSessions(localRawData, deletedSessionIds);
+      finalSyncData = selectSessionIndex(localData, remoteData, {
+        base: await readPreviousSessionIndex(syncConfig),
+        preferLocal: localEntry.lastModified > manifestEntryTime(entry),
+        choices: options.choices,
       });
-      merged = true;
     }
-
+    // Compression is a storage preference. Keep it when a newer version
+    // arrives from a device that was editing a plain copy offline.
     if (isSessionMessagesPath(path) && isCompressedSessionBody(localRawData)
-      && !isCompressedSessionBody(finalSyncData)) {
-      finalSyncData = await compressSessionBody(finalSyncData);
-    }
+      && !isCompressedSessionBody(finalSyncData)) finalSyncData = await compressSessionBody(finalSyncData);
     const content = formatStructuredContent(path, finalSyncData);
-    const baselineContent = formatStructuredContent(path, remoteData);
     if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
       return { conflict: true };
     }
     await writePathText(path, content, { internal: true });
-    if (!options.cloudBase) await writeStructuredBase(path, remoteData, syncConfig);
-    return {
-      merged,
-      remoteHash,
-      baselineLocalHash: await hashBytes(new TextEncoder().encode(baselineContent)),
-      syncData: finalSyncData,
-      content,
-    };
+    // A sibling transfer or even the base write below may still fail.
+    if (options.selectSessions || remoteSnapshot.candidateCount > 1) options.stats.merged += 1;
+    else options.stats.downloaded += 1;
+    if (!options.cloudBase && (path === 'session.json' || isSessionMessagesPath(path))) {
+      await writeStructuredBase(path, remoteData, syncConfig);
+    }
+    return { remoteHash };
   }
 
   const readLimit = entry.size != null && Number.isSafeInteger(Number(entry.size))
@@ -3578,7 +3420,64 @@ async function applyRemoteFile(
   }
   if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) return { conflict: true };
   await writePathBytes(path, bytes, { internal: true });
-  return { merged: false, remoteHash: entry.hash || await hashBytes(bytes) };
+  options.stats.downloaded += 1;
+  return { remoteHash: entry.hash || await hashBytes(bytes) };
+}
+
+// Only compare clocks if both sides edited the same content. Downloading
+// an unchanged file gives it a new OPFS mtime but is never a local edit.
+function remoteContentChanged(entry, previous) {
+  if (!remoteEntryChanged(entry, previous)) return false;
+  return !entry.hash || entry.hash !== previous?.remoteHash || structuredCandidateEntries(entry).length > 1;
+}
+
+// The index, hot body and sealed history belong to the same conversation.
+// Choose once, before starting concurrent downloads, and reuse the decision
+// for every conflicting part. Read the small index only if a body conflicts.
+async function sessionConflictChoices(backend, syncConfig, manifest, local, state, cache, cacheableKeys) {
+  const choices = new Map();
+  const conflicts = [];
+  for (const [path, file] of local) {
+    if (!isSessionMessagesPath(path) || !file.size) continue;
+    const entry = manifest.files[path];
+    const previous = state.files[path];
+    if (!entry || entry.deleted || entry.restored || entry.hash === file.hash) continue;
+    if (localChangedSinceState(file, previous) && remoteContentChanged(entry, previous)) {
+      conflicts.push([cloudSessionId(path), file, entry]);
+    }
+  }
+  if (!conflicts.length) return choices;
+  const index = manifest.files['session.json'];
+  const localIndex = local.get('session.json');
+  const byId = (rows) => new Map(rows.map((row) => [String(row.id), row]));
+  const localRows = localIndex?.size ? byId(JSON.parse(await localIndex.blob.text())) : new Map();
+  let remoteRows = localRows;
+  if (index?.structured && !index.deleted && (index.hash !== localIndex?.hash || index.structuredCandidates?.length)) {
+    for (const item of structuredCandidateEntries(index)) cacheableKeys.add(item.yjsKey);
+    const snapshot = await readRemoteStructuredData(backend, syncConfig, 'session.json', index, cache, cacheableKeys);
+    remoteRows = byId(snapshot.data);
+  }
+  for (const [id, file, entry] of conflicts) {
+    const left = localRows.get(id);
+    const right = remoteRows.get(id);
+    let order = left && right ? compareSessionVersions(left, right) : 0;
+    // Older clients recorded status before flushing the matching animation
+    // frame. Equal run cursors can still have different persisted replies.
+    const run = left?.remoteRun;
+    if (entry.structured && run?.id && run.id === right?.remoteRun?.id
+      && run.replyId === right.remoteRun.replyId && run.sequence === right.remoteRun.sequence) {
+      const path = file.path;
+      const snapshot = await readRemoteStructuredData(backend, syncConfig, path, entry, cache, cacheableKeys);
+      const cursor = async (data) => {
+        const body = parseHotFileBody(await expandSessionBody(data, MAX_REMOTE_PAYLOAD_BYTES));
+        return Number(body?.hotMessages.find((row) => row.id === run.replyId)?.remoteEventSequence) || 0;
+      };
+      const localCursor = await cursor(JSON.parse(await file.blob.text()));
+      order = localCursor - await cursor(snapshot.data) || order;
+    }
+    choices.set(id, order ? order > 0 : file.lastModified > manifestEntryTime(entry));
+  }
+  return choices;
 }
 
 function remoteEntryChanged(entry, previous) {
@@ -3642,7 +3541,7 @@ function localChangedSinceState(localEntry, previous) {
   return previous.hash !== localEntry.hash;
 }
 
-async function reconcileLocalPathNamespaces(manifestFiles, local, state, syncConfig) {
+async function reconcileLocalPathNamespaces(manifestFiles, local, state, syncConfig, stats) {
   const remoteLivePaths = new Set(
     Object.entries(manifestFiles || {})
       .filter(([, entry]) => entry && !entry.deleted && !entry.restored)
@@ -3680,7 +3579,6 @@ async function reconcileLocalPathNamespaces(manifestFiles, local, state, syncCon
     }
   }
 
-  let removed = 0;
   let remoteRemoved = 0;
   for (const [root, { localPaths, remotePaths }] of conflicts) {
     const localShapeChanged = [...localPaths].some((path) => (
@@ -3705,6 +3603,7 @@ async function reconcileLocalPathNamespaces(manifestFiles, local, state, syncCon
       if (!(await deletePathNonRecursive(path, { internal: true }))) {
         throw new Error(`Local path changed while resolving a sync namespace conflict: ${path}`);
       }
+      stats.deleted += 1;
     }
     if (!localPaths.has(root) && !(await deleteEmptyPathTree(root, { internal: true }))) {
       throw new Error(`Local path changed while resolving a sync namespace conflict: ${root}`);
@@ -3713,10 +3612,9 @@ async function reconcileLocalPathNamespaces(manifestFiles, local, state, syncCon
       await deleteStructuredBase(path, syncConfig);
       local.delete(path);
       delete state.files[path];
-      removed += 1;
     }
   }
-  return { removed, remoteRemoved };
+  return { remoteRemoved };
 }
 
 function preferLocalPathNamespaces(manifestFiles, stateFiles, local) {
@@ -3789,6 +3687,29 @@ async function cloudFile(backend, syncConfig, path, reference) {
   return new File([content], path.split('/').at(-1), { lastModified: Date.parse(ref.updatedAt) || 0 });
 }
 
+// A zero-byte index or unarchived body can block startup before the normal
+// pull runs. Fetch just that file on request. Leave the journal, merge bases
+// and sync state untouched until the recovered app can reconcile them.
+export async function restoreEmptySessionFile(path) {
+  const syncConfig = assertSyncConfigured(getSyncConfig());
+  if (!syncConfig.enabled || (path !== 'session.json' && !isSessionMessagesPath(path))) {
+    throw new Error('Session recovery is unavailable');
+  }
+  return withBrowserSyncLock(syncConfig, () => withStateLock(async () => {
+    const state = await loadState(syncConfig);
+    const backend = syncBackendFactory(syncConfig);
+    const { manifest } = await loadRemoteManifest(backend, syncConfig, state);
+    const entry = manifest.files[path];
+    const candidates = structuredCandidateEntries(entry);
+    if (findDeletedAncestor(state.files, path, true) || findDeletedAncestor(manifest.files, path, true)
+      || !candidates.length || candidates.some((item) => item.hashType !== 'content' || !item.hash)) {
+      throw new Error('No verifiable cloud session file');
+    }
+    const { data } = await readRemoteStructuredData(backend, syncConfig, path, entry);
+    await fillEmptySessionFile(path, data);
+  }));
+}
+
 export async function readCloudSessionFile(path, ref, backendId) {
   const syncConfig = assertSyncConfigured(getSyncConfig());
   if (syncBackendIdentity(syncConfig) !== backendId) {
@@ -3807,7 +3728,7 @@ export async function openCloudSession(path, index) {
   const backend = syncBackendFactory(syncConfig);
   return withBrowserSyncLock(syncConfig, () => withStateLock(async () => {
     const state = await loadState(syncConfig);
-    if (!state.files[path]?.cloud || state.files[path].deleted || await pathFileExists(path)) {
+    if (!state.files[path]?.cloud || state.files[path].deleted || await pathFileExists(path, { nonEmpty: true })) {
       throw new Error('Session changed while opening. Retry.');
     }
     const { manifest } = await loadRemoteManifest(backend, syncConfig, state);
@@ -3829,7 +3750,7 @@ export async function openCloudSession(path, index) {
     if (!body) throw new Error(`Invalid cloud session: ${path}`);
     for (const { index: ordinal } of body.chunks) {
       const name = `sessions/${cloudSessionId(path)}/${chunkFileName(ordinal)}`;
-      if (!await pathFileExists(name)) await read(name);
+      if (!await pathFileExists(name, { nonEmpty: true })) await read(name);
     }
     await saveState(state, syncConfig);
     return files;
@@ -3954,28 +3875,24 @@ export async function prepareSessionArchiveChange(next, current = getSyncConfig(
   })));
 }
 
-async function pullInternal(syncConfig, runtime = {}) {
-  const backend = runtime.backend || syncBackendFactory(syncConfig);
+async function pullInternal(syncConfig, runtime, conflictsOnly = false) {
+  const backend = syncBackendFactory(syncConfig);
   setSyncProgress({ phase: 'connect', done: 0, total: null });
-  const state = runtime.state || await loadState(syncConfig);
-  const remote = runtime.remote || await loadRemoteManifest(backend, syncConfig, state);
+  const state = await loadState(syncConfig);
+  const remote = await loadRemoteManifest(backend, syncConfig, state);
   const manifest = remote.manifest;
-  let local = runtime.local;
-  if (!local) {
-    setSyncProgress({ phase: 'scan', done: 0, total: null });
-    local = await localFileMap(
-      state,
-      syncConfig,
-      (done, total, doneBytes, totalBytes) => setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes })
-    );
-    setSyncProgress({ phase: 'pull', done: 0, total: null });
-  }
-  const payloadReadCache = runtime.payloadReadCache || new Map();
-  runtime.payloadReadCache = payloadReadCache;
-  const rawConflictPaths = runtime.rawConflictPaths || new Set();
-  runtime.rawConflictPaths = rawConflictPaths;
+  setSyncProgress({ phase: 'scan', done: 0, total: null });
+  const local = await localFileMap(state, syncConfig, (done, total, doneBytes, totalBytes) =>
+    setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes }));
+  setSyncProgress({ phase: 'pull', done: 0, total: null });
+  const { payloadReadCache } = runtime;
+  const changedDuringSync = new Set();
+  runtime.changedDuringSync = changedDuringSync;
   const cacheablePayloadKeys = duplicateRemotePayloadKeys(manifest, syncConfig);
-  const eligible = await pullArchivePolicy(syncConfig, backend, manifest, local, payloadReadCache, cacheablePayloadKeys);
+  const choices = await sessionConflictChoices(
+    backend, syncConfig, manifest, local, state, payloadReadCache, cacheablePayloadKeys
+  );
+  runtime.sessionChoices = choices;
   // Conditional manifests replace the entire snapshot under ETag CAS. If
   // a previously acknowledged deletion disappears, another device restored
   // the path. A legacy mirror alone cannot establish that ordering.
@@ -4018,6 +3935,7 @@ async function pullInternal(syncConfig, runtime = {}) {
   const deletedAgentIds = mergeSets(collectDeletedAgentIds(manifest.files), collectDeletedAgentIds(state.files));
   const locallyDeletedPaths = collectDeletedPaths(state.files);
   const stats = { downloaded: 0, merged: 0, deleted: 0, skipped: 0, conflicts: 0 };
+  runtime.phases.push(stats);
   const transferTasks = [];
   const handledRemoteDeletions = new Set();
   const protectedRemoteDeletionPaths = new Set();
@@ -4025,36 +3943,30 @@ async function pullInternal(syncConfig, runtime = {}) {
   // Repair deterministic file-vs-directory winners before opening remote
   // payloads. Unchanged local losers are safe to remove; a changed local shape
   // is preserved and becomes the replacement published by the push phase.
-  const namespaceRepair = await reconcileLocalPathNamespaces(
+  const namespaceRepair = conflictsOnly ? { remoteRemoved: 0 } : await reconcileLocalPathNamespaces(
     manifest.files,
     local,
     state,
-    syncConfig
+    syncConfig,
+    stats
   );
-  stats.deleted += namespaceRepair.removed;
   recordConflict(stats, 'pathType', namespaceRepair.remoteRemoved);
   if (namespaceRepair.remoteRemoved > 0) remote.needsConsolidation = true;
-  // Probe the structured bases for every unchanged structured file up front
-  // and in parallel. Doing this one file at a time inside the manifest loop
-  // costs a multi-round-trip OPFS walk per JSON/YAML file and is what kept
-  // the UI at "Scanning files 100%" for seconds on mobile.
-  const structuredBasePresence = await collectStructuredBasePresence(
-    Object.entries(manifest.files || {})
-      .filter(([path, entry]) => (
-        !entry?.deleted
-        && !entry?.restored
-        && entry.structured
-        && entry.hash
-        && local.get(path)?.hash === entry.hash
-        && !isConfigPath(path)
-      ))
-      .map(([path]) => path),
-    syncConfig
-  );
+  const indexFile = local.get('session.json');
+  const remoteIndex = manifest.files['session.json'];
+  // A push may have to publish a shared list, e.g. after a deletion.
+  // Resolve the sessions referenced by that list before installing it.
+  const syncSessions = !conflictsOnly || Boolean(indexFile?.size && remoteIndex
+    && remoteEntryChanged(remoteIndex, state.files['session.json'])
+    && (choices.size || deletedSessionIds.size || remoteIndex.structuredCandidates?.length
+      || localChangedSinceState(indexFile, state.files['session.json'])));
 
+  const eligible = syncSessions
+    ? await pullArchivePolicy(syncConfig, backend, manifest, local, payloadReadCache, cacheablePayloadKeys)
+    : () => false;
   // Directory tombstones cover cloud-only descendants absent from the scan.
   for (const [path, previous] of Object.entries(state.files)) {
-    if (!previous.cloud || previous.deleted || local.has(path)) continue;
+    if (!syncSessions || !previous.cloud || previous.deleted || local.has(path)) continue;
     const deletion = findDeletedAncestor(manifest.files, path);
     if (deletion) {
       state.files[path] = buildRemoteTombstoneState(previous, deletion.entry);
@@ -4065,13 +3977,13 @@ async function pullInternal(syncConfig, runtime = {}) {
   // A directory tombstone may be the only remote entry for its descendants.
   // Apply it against the local file index before iterating manifest entries.
   for (const [path, scannedEntry] of [...local]) {
+    if (conflictsOnly && !(syncSessions && cloudSessionId(path))) continue;
     let localEntry = scannedEntry;
     const deletion = findDeletedAncestor(manifest.files, path, true);
     if (!deletion) continue;
     const previous = state.files[path];
-    const localWins = localChangedSinceState(localEntry, previous)
-      && !isSessionMessagesPath(path);
-    if (localWins) {
+    if (localEditWinsDeletion(path, localEntry, previous, deletion.entry)) {
+      if (isSessionMessagesPath(path)) deletedSessionIds.delete(cloudSessionId(path));
       if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
         localEntry = await currentLocalEntry(path);
         if (localEntry) local.set(path, localEntry);
@@ -4097,11 +4009,11 @@ async function pullInternal(syncConfig, runtime = {}) {
       protectedRemoteDeletionPaths.add(deletion.path);
       continue;
     }
+    stats.deleted += 1;
     await deleteStructuredBase(path, syncConfig);
     local.delete(path);
     locallyDeletedPaths.add(path);
     state.files[path] = buildRemoteTombstoneState(previous, deletion.entry);
-    stats.deleted += 1;
   }
 
   for (const [path, entry] of Object.entries(manifest.files || {})) {
@@ -4116,6 +4028,15 @@ async function pullInternal(syncConfig, runtime = {}) {
     }
     let localEntry = local.get(path);
     const previous = state.files[path];
+    // A manual push resolves competing edits with the same rule as a pull,
+    // but leaves unrelated remote-only files and remote deletions to the
+    // normal directional logic.
+    const sessionId = cloudSessionId(path);
+    const preferLocal = choices.get(sessionId);
+    const includeSession = syncSessions && (sessionId || path === 'session.json');
+    if (conflictsOnly && !includeSession && !previous?.deleted && (entry.deleted || findDeletedAncestor(manifest.files, path)
+      || findDeletedAncestor(state.files, path, true) || isEmptySessionFile(path, localEntry)
+      || !localChangedSinceState(localEntry, previous) || !remoteEntryChanged(entry, previous))) continue;
 
     // A directory deletion leaves the children's previous manifest entries
     // in place. Revisions only order versions of the same path. Comparing a
@@ -4125,10 +4046,10 @@ async function pullInternal(syncConfig, runtime = {}) {
       ? { path, entry: state.files[path] }
       : findDeletedAncestor(state.files, path);
     if (localDeletion && !deletedParent) {
-      const remoteWins = !entry.deleted
-        && !isSessionMessagesPath(path)
-        && compareEntryVersions(entry, localDeletion.entry) > 0;
+      const remoteWins = !entry.deleted && remoteContentChanged(entry, previous)
+        && compareFileVersions(entry, localDeletion.entry) > 0;
       if (remoteWins) {
+        if (isSessionMessagesPath(path)) deletedSessionIds.delete(cloudSessionId(path));
         clearDeletedPathCandidates(state.files, path);
         locallyDeletedPaths.delete(path);
         recordConflict(stats, 'deleteVsEdit');
@@ -4151,9 +4072,9 @@ async function pullInternal(syncConfig, runtime = {}) {
           recordConflict(stats, 'changedDuringSync');
           continue;
         }
+        stats.deleted += 1;
         await deleteStructuredBase(path, syncConfig);
         local.delete(path);
-        stats.deleted += 1;
       } else {
         stats.skipped += 1;
       }
@@ -4175,9 +4096,8 @@ async function pullInternal(syncConfig, runtime = {}) {
     const remoteDeletion = entry.deleted ? { path, entry } : deletedParent;
     if (remoteDeletion) {
       if (!localEntry) localEntry = await resolveLocalEntry(local, path, state.files);
-      const localWins = localChangedSinceState(localEntry, previous)
-        && !isSessionMessagesPath(path);
-      if (localWins) {
+      if (localEditWinsDeletion(path, localEntry, previous, remoteDeletion.entry)) {
+        if (isSessionMessagesPath(path)) deletedSessionIds.delete(cloudSessionId(path));
         recordConflict(stats, 'deleteVsEdit');
         protectedRemoteDeletionPaths.add(remoteDeletion.path);
       } else {
@@ -4196,9 +4116,9 @@ async function pullInternal(syncConfig, runtime = {}) {
             protectedRemoteDeletionPaths.add(remoteDeletion.path);
             continue;
           }
+          stats.deleted += 1;
           await deleteStructuredBase(path, syncConfig);
           local.delete(path);
-          stats.deleted += 1;
         } else {
           // Descendants were handled individually in the prepass. Avoid a
           // recursive directory removal here: a new child may have been
@@ -4221,14 +4141,11 @@ async function pullInternal(syncConfig, runtime = {}) {
       }
     }
     localEntry = await resolveLocalEntry(local, path, state.files);
-    const localDirty = localChangedSinceState(localEntry, previous);
-    // Raw files have no mergeable metadata. A newer revision with the same
-    // bytes as our common base (e.g. edit then revert) is not a competing
-    // edit. Keep the dirty local hash pending for the next push.
-    const rawBaseUnchanged = !entry.structured && !previous?.deleted && localDirty
-      && entry.hashType === 'content' && entry.hash && entry.hash === previous?.remoteHash
-      && entry.hash === previous.hash;
-    const remoteNewer = !localEntry || (!rawBaseUnchanged && remoteEntryChanged(entry, previous));
+    const interrupted = isEmptySessionFile(path, localEntry);
+    const localDirty = !interrupted && localChangedSinceState(localEntry, previous);
+    const selectSessions = path === 'session.json' && localDirty;
+    const remoteChanged = localDirty ? remoteContentChanged(entry, previous) : remoteEntryChanged(entry, previous);
+    const applyRemote = !localEntry || interrupted || (preferLocal === undefined ? remoteChanged : !preferLocal);
 
     if (
       localEntry
@@ -4250,7 +4167,8 @@ async function pullInternal(syncConfig, runtime = {}) {
       };
       const cloudBase = eligible(path) && cloudReference(path, entry, syncConfig);
       if (cloudBase) state.files[path].cloud = cloudBase;
-      else if (entry.structured && !structuredBasePresence.has(path)) {
+      else if (path === 'session.json' && entry.structured
+        && !await pathFileExists(await structuredBasePath(path, syncConfig), { nonEmpty: true })) {
         const localData = parseStructuredContent(path, await localEntry.blob.text());
         await writeStructuredBase(
           path,
@@ -4262,7 +4180,7 @@ async function pullInternal(syncConfig, runtime = {}) {
       continue;
     }
 
-    if (!remoteNewer) {
+    if (!applyRemote) {
       if (localEntry) {
         state.files[path] = {
           ...(previous || {}),
@@ -4273,62 +4191,46 @@ async function pullInternal(syncConfig, runtime = {}) {
       continue;
     }
 
-    const generatedIdentity = !entry.structured && localDirty && entry.hash && entry.size > 0
-      && await isUntrackedIdentityTemplate(path, localEntry, previous);
-    if (!entry.structured && localDirty && !generatedIdentity) {
-      if (!(await localSnapshotStillCurrent(path, localEntry, { verifyHash: true }))) {
-        recordConflict(stats, 'changedDuringSync');
-        rawConflictPaths.add(path);
-        continue;
-      }
-      const conflictPath = await rawConflictPath(path, localEntry, entry);
-      const existingConflict = local.get(conflictPath) || await currentLocalEntry(conflictPath);
-      if (existingConflict && existingConflict.hash !== localEntry.hash) {
-        throw new Error(`Sync conflict backup path is unexpectedly occupied: ${conflictPath}`);
-      }
-      if (!existingConflict) {
-        await writePathBlob(conflictPath, localEntry.blob, { internal: true });
-      }
-      const conflictEntry = existingConflict || await currentLocalEntry(conflictPath);
-      if (!conflictEntry) throw new Error(`Failed to preserve local sync conflict: ${path}`);
-      local.set(conflictPath, conflictEntry);
-      recordConflict(stats, 'localCopyPreserved');
-      rawConflictPaths.add(path);
+    // Untracked templates and sync bootstrap settings do not constitute
+    // edits to an existing cloud workspace on a newly configured device.
+    if (localDirty && !selectSessions && preferLocal === undefined && localEntry.lastModified > manifestEntryTime(entry)
+      && !(isConfigPath(path) && !previous)
+      && !(entry.hash && entry.size > 0 && await isUntrackedIdentityTemplate(path, localEntry, previous))) {
+      stats.skipped += 1;
+      continue;
     }
 
     const transfer = async () => {
-      const result = await applyRemoteFile(
-        backend,
-        syncConfig,
-        path,
-        entry,
-        localEntry,
-        deletedSessionIds,
-        deletedAgentIds,
-        {
-          mergeLocal: Boolean(entry.structured && localDirty),
-          cloud: previous?.cloud,
-          cloudBase: eligible(path) && cloudReference(path, entry, syncConfig),
-          payloadReadCache,
-          cacheablePayloadKeys,
-        }
-      );
-      if (!result || result.conflict) return { path, entry, result };
-
-      const file = await readPathBlob(path);
-      return {
-        path,
-        entry,
-        result,
-        localEntry: {
-          path,
-          size: file.size,
-          lastModified: file.lastModified,
-          hash: await hashBlob(file),
-          blob: file,
-        },
+      const cloudBase = eligible(path) && cloudReference(path, entry, syncConfig);
+      const result = await applyRemoteFile(backend, syncConfig, path, entry, localEntry,
+        deletedSessionIds, deletedAgentIds, {
+          stats, selectSessions, choices, cloudBase, payloadReadCache, cacheablePayloadKeys,
+        });
+      if (!result) {
+        stats.skipped += 1;
+        return;
+      }
+      const applied = !result.conflict && await currentLocalEntry(path);
+      if (!applied) {
+        recordConflict(stats, 'changedDuringSync');
+        changedDuringSync.add(path);
+        return;
+      }
+      state.files[path] = {
+        ...stateAfterAppliedRemote(applied, result.remoteHash || entry.hash || previous?.hash || null),
+        remoteHash: result.remoteHash || entry.hash || null,
+        remoteUpdatedAt: entry.updatedAt,
+        remoteRevision: entryRevision(entry),
+        remoteFingerprint: remoteEntryFingerprint(entry),
+        yjsKey: entry.yjsKey || null,
+        objectKey: entry.objectKey || null,
+        deleted: false,
+        remoteDeleted: false,
+        ...(cloudBase ? { cloud: cloudBase } : {}),
       };
+      local.set(path, applied);
     };
+    transfer.path = path;
     transfer.size = remoteTransferSize(entry);
     transferTasks.push(transfer);
   }
@@ -4347,85 +4249,42 @@ async function pullInternal(syncConfig, runtime = {}) {
   let pulledCount = 0;
   let pulledBytes = 0;
   setSyncProgress({ phase: 'pull', done: 0, total: transferTasks.length, doneBytes: 0, totalBytes: totalPullBytes });
-  const transferResults = await mapWithConcurrency(
-    transferTasks,
-    async (transfer) => {
-      const result = await transfer();
-      pulledCount += 1;
-      pulledBytes += Number(transfer.size) || 0;
-      setSyncProgress({
-        phase: 'pull',
-        done: pulledCount,
-        total: transferTasks.length,
-        doneBytes: pulledBytes,
-        totalBytes: totalPullBytes,
-      });
-      return result;
-    },
-    maxConcurrentRequestsForEntries(syncConfig, transferTasks)
-  );
-  for (const { path, entry, result, localEntry } of transferResults) {
-    const previous = state.files[path];
-    if (!result) {
-      stats.skipped += 1;
-      continue;
+  const download = async (transfer) => {
+    await transfer();
+    pulledBytes += Number(transfer.size) || 0;
+    setSyncProgress({
+      phase: 'pull', done: ++pulledCount, total: transferTasks.length,
+      doneBytes: pulledBytes, totalBytes: totalPullBytes,
+    });
+  };
+  try {
+    // Match the local save order. Publish the index only once its bodies
+    // and any new cloud references are available.
+    const index = transferTasks.find((task) => task.path === 'session.json');
+    const files = index ? transferTasks.filter((task) => task !== index) : transferTasks;
+    await mapWithConcurrency(files, download, maxConcurrentRequestsForEntries(syncConfig, files));
+    if (index) {
+      if ([...changedDuringSync].some(cloudSessionId)) changedDuringSync.add(index.path);
+      else await download(index);
     }
-    if (result.conflict) {
-      recordConflict(stats, 'changedDuringSync');
-      continue;
-    }
-    rawConflictPaths.delete(path);
-    state.files[path] = {
-      ...stateAfterAppliedRemote(
-        localEntry,
-        result.baselineLocalHash || result.remoteHash || entry.hash || previous?.hash || null
-      ),
-      remoteHash: result.remoteHash || entry.hash || null,
-      remoteUpdatedAt: entry.updatedAt,
-      remoteRevision: entryRevision(entry),
-      remoteFingerprint: remoteEntryFingerprint(entry),
-      yjsKey: entry.yjsKey || null,
-      objectKey: entry.objectKey || null,
-      deleted: false,
-      remoteDeleted: false,
-    };
-    const cloudBase = eligible(path) && cloudReference(path, entry, syncConfig);
-    if (cloudBase) state.files[path].cloud = cloudBase;
-    local.set(path, localEntry);
-    if (result.merged) stats.merged += 1;
-    else stats.downloaded += 1;
+  } catch (error) {
+    // Workers have drained. Remember successfully installed versions so
+    // their download times can't beat later edits on the next sync.
+    if (pulledCount) await saveState(state, syncConfig);
+    throw error;
   }
 
   runtime.backend = backend;
   runtime.remote = remote;
   runtime.state = state;
   runtime.local = local;
-  if (!runtime.deferStateSave) {
-    await saveState(state, syncConfig);
-    await archiveCommittedSessions(syncConfig, runtime, stats);
-  }
   return stats;
 }
 
-async function pushInternal(syncConfig, runtime = {}) {
-  const backend = runtime.backend || syncBackendFactory(syncConfig);
-  setSyncProgress({ phase: 'connect', done: 0, total: null });
-  const state = runtime.state || await loadState(syncConfig);
-  const remote = runtime.remote || await loadRemoteManifest(backend, syncConfig, state);
+async function pushInternal(syncConfig, runtime) {
+  const { backend, state, remote, local } = runtime;
   const manifest = remote.manifest;
-  let local = runtime.local;
-  if (!local) {
-    setSyncProgress({ phase: 'scan', done: 0, total: null });
-    local = await localFileMap(
-      state,
-      syncConfig,
-      (done, total, doneBytes, totalBytes) => setSyncProgress({ phase: 'scan', done, total, doneBytes, totalBytes })
-    );
-    // The scan is finished; everything until the payload work is network I/O
-    // (authority probes, conditional-write checks). Keep the label honest
-    // instead of parking on "Scanning files 100%" for the whole prelude.
-    setSyncProgress({ phase: 'connect', done: 0, total: null });
-  }
+  setSyncProgress({ phase: 'connect', done: 0, total: null });
   if (
     !state.authorityMarkerVerified
     && (remote.mode === 'sharded' ? remote.hasCausalAuthority : remote.exists)
@@ -4441,16 +4300,8 @@ async function pushInternal(syncConfig, runtime = {}) {
     }
     state.authorityMarkerVerified = true;
   }
-  const payloadReadCache = runtime.payloadReadCache || new Map();
-  runtime.payloadReadCache = payloadReadCache;
-  const cacheablePayloadKeys = duplicateRemotePayloadKeys(manifest, syncConfig);
-  const payloadUploads = runtime.payloadUploads || new Map();
-  const uploadedPayloadKeys = runtime.uploadedPayloadKeys || new Set();
-  const knownRemotePayloadKeys = runtime.knownRemotePayloadKeys
-    || referencedRemotePayloadKeys(manifest);
-  runtime.payloadUploads = payloadUploads;
-  runtime.uploadedPayloadKeys = uploadedPayloadKeys;
-  runtime.knownRemotePayloadKeys = knownRemotePayloadKeys;
+  const { payloadUploads, uploadedPayloadKeys } = runtime;
+  const knownRemotePayloadKeys = referencedRemotePayloadKeys(manifest);
   const uploadPayloadOnce = async (key, body) => {
     if (knownRemotePayloadKeys.has(key)) return false;
     let pending = payloadUploads.get(key);
@@ -4504,6 +4355,7 @@ async function pushInternal(syncConfig, runtime = {}) {
     state.conditionalWritesVerified = true;
   }
   const stats = { uploaded: 0, merged: 0, deleted: 0, skipped: 0, conflicts: 0 };
+  runtime.phases.push(stats);
   const obsoleteSensitiveKeys = new Set();
   const pendingStructuredBases = new Map();
   const eligible = syncConfig.enabled && syncConfig.sessionArchive?.enabled
@@ -4552,7 +4404,7 @@ async function pushInternal(syncConfig, runtime = {}) {
         exactRemote
         && !exactRemote.deleted
         && !previous.remoteDeleted
-        && compareEntryVersions(previous, exactRemote) <= 0
+        && compareFileVersions(previous, exactRemote) <= 0
       ) continue;
       const deletionBase = exactRemote && !exactRemote.deleted && previous.remoteDeleted
         ? {
@@ -4600,7 +4452,7 @@ async function pushInternal(syncConfig, runtime = {}) {
     if (Number(entry.size) > MAX_REMOTE_PAYLOAD_BYTES) {
       throw new Error(`Sync file exceeds the 512 MiB safety limit: ${path}`);
     }
-    if (runtime.rawConflictPaths?.has(path)) {
+    if (runtime.changedDuringSync?.has(path)) {
       recordConflict(stats, 'changedDuringSync');
       return;
     }
@@ -4617,6 +4469,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       if (!(await deletePathNonRecursive(path, { internal: true }))) {
         throw new Error(`Local path changed while applying a sync deletion: ${path}`);
       }
+      stats.deleted += 1;
       await deleteStructuredBase(path, syncConfig);
       const deleteEntry = makeDeleteEntry(previous || remoteEntry || entry, state.clientId);
       if (!remoteEntry?.deleted && !findDeletedAncestor(manifest.files, path)) {
@@ -4632,7 +4485,6 @@ async function pushInternal(syncConfig, runtime = {}) {
         manifestDirty = true;
       }
       state.files[path] = { ...(previous || {}), ...deleteEntry };
-      stats.deleted += 1;
       return;
     }
 
@@ -4640,9 +4492,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       ? { path, entry: remoteEntry }
       : findDeletedAncestor(manifest.files, path);
     if (remoteDeletion) {
-      const localWins = localChangedSinceState(entry, previous)
-        && !isSessionMessagesPath(path);
-      if (!localWins) {
+      if (!localEditWinsDeletion(path, entry, previous, remoteDeletion.entry)) {
         if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
           recordConflict(stats, 'changedDuringSync');
           return;
@@ -4650,9 +4500,9 @@ async function pushInternal(syncConfig, runtime = {}) {
         if (!(await deletePathNonRecursive(path, { internal: true }))) {
           throw new Error(`Local path changed while applying a remote sync deletion: ${path}`);
         }
+        stats.deleted += 1;
         await deleteStructuredBase(path, syncConfig);
         state.files[path] = buildRemoteTombstoneState(previous, remoteDeletion.entry);
-        stats.deleted += 1;
         return;
       }
       if (!(await localSnapshotStillCurrent(path, entry, { verifyHash: true }))) {
@@ -4685,6 +4535,7 @@ async function pushInternal(syncConfig, runtime = {}) {
       if (!(await deletePathNonRecursive(path, { internal: true }))) {
         throw new Error(`Local path changed while pruning a deleted agent: ${path}`);
       }
+      stats.deleted += 1;
       await deleteStructuredBase(path, syncConfig);
       const deleteEntry = makeDeleteEntry(previous || remoteEntry || entry, state.clientId);
       if (!remoteEntry?.deleted && !findDeletedAncestor(manifest.files, path)) {
@@ -4692,10 +4543,13 @@ async function pushInternal(syncConfig, runtime = {}) {
         manifestDirty = true;
       }
       state.files[path] = { ...(previous || {}), ...deleteEntry };
-      stats.deleted += 1;
       return;
     }
 
+    if (isEmptySessionFile(path, entry)) {
+      stats.skipped += 1;
+      return;
+    }
     const shouldPruneIndex = (path === 'session.json' && deletedSessionIds.size > 0)
       || (isConfigPath(path) && deletedAgentIds.size > 0);
     const needsSecretScrub = isConfigPath(path)
@@ -4732,6 +4586,8 @@ async function pushInternal(syncConfig, runtime = {}) {
       && previous?.hash === entry.hash
       && remoteEntry
       && !remoteEntry.deleted
+      && !(runtime.sessionChoices.get(cloudSessionId(path)) && remoteEntry.hash !== entry.hash)
+      && !(eligible(path) && remoteEntry.hash !== entry.hash)
       && structuredCandidateEntries(remoteEntry).length <= 1
     ) {
       state.files[path] = { ...previous, ...localStateFields(entry) };
@@ -4752,51 +4608,24 @@ async function pushInternal(syncConfig, runtime = {}) {
     let basePayloadSizeValue = null;
     let basePayloadHashValue = null;
     let finalLocalEntry = entry;
+    let editedAt = entry.lastModified;
     let syncData;
     let remoteContentCurrent = false;
 
     if (structured) {
       const localText = await entry.blob.text();
       const localRawData = parseStructuredContent(path, localText);
-      let localData = pruneDeletedRecords(path, localRawData, deletedSessionIds, deletedAgentIds);
-      syncData = localData;
-
-      const shouldReadRemote = remoteEntry
-        && !remoteEntry.deleted
-        && (needsSecretScrub || remoteEntryChanged(remoteEntry, previous));
-      if (shouldReadRemote) {
-        const remoteSnapshot = await readRemoteStructuredData(
-          backend,
-          syncConfig,
-          path,
-          remoteEntry,
-          payloadReadCache,
-          cacheablePayloadKeys
-        );
-        if (remoteSnapshot) {
-          const remoteRawData = remoteSnapshot.data;
-          const deletedLlmRecords = collectDeletedRecordIds(path, localRawData, remoteRawData);
-          localData = pruneDeletedRecords(
-            path,
-            localRawData,
-            deletedSessionIds,
-            deletedAgentIds,
-            deletedLlmRecords
-          );
-          const remoteData = pruneDeletedRecords(
-            path,
-            remoteRawData,
-            deletedSessionIds,
-            deletedAgentIds,
-            deletedLlmRecords
-          );
-          const baseData = await readStructuredBase(path, syncConfig, previous?.cloud);
-          const migratedRemote = migrateProjectedConfig(path, remoteEntry, remoteData, localData);
-          syncData = await mergeLocalStructuredData(path, baseData, localData, migratedRemote, {
-            localUpdatedAt: entry.lastModified,
-            remoteUpdatedAt: Date.parse(remoteEntry.updatedAt || 0),
-          });
-          stats.merged += 1;
+      syncData = pruneDeletedRecords(path, localRawData, deletedSessionIds, deletedAgentIds);
+      if (isSessionMessagesPath(path)) {
+        if (remoteEntry?.compressed && !isCompressedSessionBody(syncData)) {
+          syncData = await compressSessionBody(syncData);
+        } else if (isCompressedSessionBody(syncData) && previous?.remoteHash && previous.remoteUpdatedAt) {
+          // A background gzip pass must not make an older conversation win.
+          const plain = await expandSessionBody(syncData, MAX_REMOTE_PAYLOAD_BYTES);
+          const text = formatStructuredContent(path, plain);
+          if (await hashBytes(new TextEncoder().encode(text)) === previous.remoteHash) {
+            editedAt = Date.parse(previous.remoteUpdatedAt) || editedAt;
+          }
         }
       }
 
@@ -4837,7 +4666,9 @@ async function pushInternal(syncConfig, runtime = {}) {
         recordConflict(stats, 'changedDuringSync');
         return;
       }
-      if (localText !== finalContent) {
+      // Leave original bytes and mtime alone when the wire encoder only
+      // changes whitespace. Eviction needs an exact copy of the wire bytes.
+      if (localText !== finalContent && (syncData !== localRawData || eligible(path))) {
         await writePathText(path, finalContent, { internal: true });
         const file = await readPathBlob(path);
         finalLocalEntry = {
@@ -4930,7 +4761,7 @@ async function pushInternal(syncConfig, runtime = {}) {
 
     const updatedAt = remoteContentCurrent && remoteEntry?.updatedAt
       ? remoteEntry.updatedAt
-      : new Date(finalLocalEntry.lastModified || Date.now()).toISOString();
+      : new Date(editedAt || Date.now()).toISOString();
     const revision = remoteContentCurrent
       ? entryRevision(remoteEntry)
       : nextEntryRevision(remoteEntry, previous, ...(restoredVersions.get(path) || []));
@@ -4957,6 +4788,7 @@ async function pushInternal(syncConfig, runtime = {}) {
           ...(basePayloadHashValue ? { basePayloadHash: basePayloadHashValue } : {}),
         } : {}),
       } : { objectKey: objectKeyValue }),
+      ...(isSessionMessagesPath(path) && isCompressedSessionBody(syncData) ? { compressed: true } : {}),
       ...(isConfigPath(path) ? {
         redacted: false,
         redactionVersion: CONFIG_FORMAT_VERSION,
@@ -4981,7 +4813,7 @@ async function pushInternal(syncConfig, runtime = {}) {
     // persisted after the manifest commit. A failed PUT leaves OPFS intact.
     const cloudBase = eligible(path) && cloudReference(path, nextManifestEntry, syncConfig);
     if (cloudBase) state.files[path].cloud = cloudBase;
-    else if (structured) pendingStructuredBases.set(path, syncData);
+    else if (path === 'session.json' || isSessionMessagesPath(path)) pendingStructuredBases.set(path, syncData);
   };
   await mapWithConcurrency(localEntries, async (entry, index) => {
     try {
@@ -5057,7 +4889,6 @@ async function pushInternal(syncConfig, runtime = {}) {
   runtime.state = state;
   runtime.local = local;
   stats.uploaded = uploadedPayloadKeys.size;
-  if (!runtime.deferStateSave) await saveState(state, syncConfig);
   return stats;
 }
 
@@ -5162,9 +4993,7 @@ async function runAutoSync(onStorageRestored) {
       pendingAutoSync = true;
       return null;
     }
-    const result = await syncNow(syncConfig);
-    if (syncResultChangedLocal(result)) await onStorageRestored?.();
-    return result;
+    return await syncNow(syncConfig, { onStorageRestored });
   } finally {
     try { releaseBeforeSync?.(); } catch (err) {
       console.warn('Auto-sync storage barrier release failed:', err);
@@ -5268,66 +5097,69 @@ export async function testSyncConnection(syncConfig = getSyncConfig()) {
   return true;
 }
 
-export async function pullSync(syncConfig = getSyncConfig()) {
+// A pull can change OPFS before a push fails, or before a manifest retry
+// that then sees an unchanged local tree. Keep the phase counters across all
+// attempts and reconcile once, after releasing the storage locks but before
+// the UI's session save barrier is released.
+const pendingRefreshes = new WeakSet();
+
+async function runStorageSync(syncConfig, { pull, push, onStorageRestored }) {
   syncConfig = assertSyncConfigured(syncConfig);
-  return runExclusive(() => withBrowserSyncLock(
-    syncConfig,
-    () => withStateLock(() => withDirectoryHandleCache(() => pullInternal(syncConfig)))
-  ));
+  return runExclusive(async () => {
+    const phases = [];
+    const shared = { phases, payloadUploads: new Map(), uploadedPayloadKeys: new Set(), payloadReadCache: new Map() };
+    const attempt = async () => {
+      const runtime = { ...shared };
+      const pulled = await pullInternal(syncConfig, runtime, !pull);
+      // Persist the exact revision we observed before a potential CAS
+      // retry can mistake downloaded files for new local edits.
+      if (pull || statsChangedLocal(pulled)) await saveState(runtime.state, syncConfig);
+      let pushed;
+      if (push) {
+        pushed = await pushInternal(syncConfig, runtime);
+        await saveState(runtime.state, syncConfig);
+      }
+      await archiveCommittedSessions(syncConfig, runtime, pushed || pulled);
+      return pull && push ? { pulled, pushed } : pushed || pulled;
+    };
+    let result;
+    let transferError;
+    try {
+      result = await withBrowserSyncLock(syncConfig, () => withStateLock(() => withDirectoryHandleCache(
+        () => push ? withManifestRetries(attempt) : attempt()
+      )));
+    } catch (error) {
+      transferError = error;
+    }
+    const changed = phases.some(statsChangedLocal);
+    if (onStorageRestored && (changed || pendingRefreshes.has(onStorageRestored))) {
+      try {
+        await onStorageRestored();
+        pendingRefreshes.delete(onStorageRestored);
+      } catch (error) {
+        // Retry even on a no-op sync. Keep the original transfer error if
+        // both the network operation and the local refresh failed.
+        pendingRefreshes.add(onStorageRestored);
+        if (result) throw error;
+        console.warn('Storage refresh after partial sync failed:', error);
+      }
+    }
+    if (!result) throw transferError;
+    if (changed && !syncResultChangedLocal(result)) result.localChanged = true;
+    return result;
+  });
 }
 
-export async function pushSync(syncConfig = getSyncConfig()) {
-  syncConfig = assertSyncConfigured(syncConfig);
-  return runExclusive(() => withBrowserSyncLock(
-    syncConfig,
-    () => withStateLock(() => withDirectoryHandleCache(() => {
-      const payloadUploads = new Map();
-      const uploadedPayloadKeys = new Set();
-      const payloadReadCache = new Map();
-      return withManifestRetries(async () => {
-        const runtime = {
-          deferStateSave: true,
-          payloadUploads,
-          uploadedPayloadKeys,
-          payloadReadCache,
-        };
-        const result = await pushInternal(syncConfig, runtime);
-        await saveState(runtime.state, syncConfig);
-        await archiveCommittedSessions(syncConfig, runtime, result);
-        return result;
-      });
-    }))
-  ));
+export function pullSync(syncConfig = getSyncConfig(), { onStorageRestored } = {}) {
+  return runStorageSync(syncConfig, { pull: true, onStorageRestored });
 }
 
-export async function syncNow(syncConfig = getSyncConfig()) {
-  syncConfig = assertSyncConfigured(syncConfig);
-  return runExclusive(() => withBrowserSyncLock(
-    syncConfig,
-    () => withStateLock(() => withDirectoryHandleCache(() => {
-      const payloadUploads = new Map();
-      const uploadedPayloadKeys = new Set();
-      const payloadReadCache = new Map();
-      return withManifestRetries(async () => {
-        const runtime = {
-          deferStateSave: true,
-          payloadUploads,
-          uploadedPayloadKeys,
-          payloadReadCache,
-        };
-        const pulled = await pullInternal(syncConfig, runtime);
-        // Pull establishes the local baseline for the exact remote revision we
-        // just observed. Persist it before attempting the manifest CAS: if a
-        // competing writer wins, the retry must not reinterpret downloaded
-        // raw files as fresh local edits and push them over that newer remote.
-        await saveState(runtime.state, syncConfig);
-        const pushed = await pushInternal(syncConfig, runtime);
-        await saveState(runtime.state, syncConfig);
-        await archiveCommittedSessions(syncConfig, runtime, pushed);
-        return { pulled, pushed };
-      });
-    }))
-  ));
+export function pushSync(syncConfig = getSyncConfig(), { onStorageRestored } = {}) {
+  return runStorageSync(syncConfig, { push: true, onStorageRestored });
+}
+
+export function syncNow(syncConfig = getSyncConfig(), { onStorageRestored } = {}) {
+  return runStorageSync(syncConfig, { pull: true, push: true, onStorageRestored });
 }
 
 function scheduleAutoSync(onStorageRestored, event) {

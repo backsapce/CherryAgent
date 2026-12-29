@@ -512,7 +512,7 @@ test('logical entry revisions beat skewed clocks and converge independently of s
   assert.equal(mergeRemoteManifests([...ties].reverse(), syncConfig).files.path.revisionBy, 'device-b');
 });
 
-test('concurrent structured writers survive different logical revision numbers', () => {
+test('concurrent structured writers select one file by time, breaking ties by revision', () => {
   const syncConfig = {
     providerPreset: 'aliyun-oss',
     bucket: 'bucket',
@@ -538,10 +538,14 @@ test('concurrent structured writers survive different logical revision numbers',
   ], syncConfig).files[path];
 
   assert.equal(merged.revision, 3);
-  assert.deepEqual(
-    merged.structuredCandidates.map(({ revisionBy }) => revisionBy).sort(),
-    ['device-a', 'device-b']
-  );
+  assert.equal(merged.structuredCandidates, undefined);
+  const later = { ...fromB, updatedAt: '2026-01-02T00:00:00.000Z' };
+  const versions = [
+    { id: 'a.json', manifest: { version: 2, files: { [path]: fromA } } },
+    { id: 'b.json', manifest: { version: 2, files: { [path]: later } } },
+  ];
+  assert.deepEqual(mergeRemoteManifests(versions, syncConfig).files[path], later);
+  assert.deepEqual(mergeRemoteManifests(versions.reverse(), syncConfig).files[path], later);
 
   const supersededSameWriter = mergeRemoteManifests([
     { id: 'a-old.json', manifest: { version: 2, files: {

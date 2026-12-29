@@ -82,6 +82,7 @@ function reconnectDelay(baseDelayMs, maxDelayMs, attempt, signal) {
  * @param {{
  *   url: string,
  *   runId: string,
+ *   replyId?: string,
  *   cursor?: number,
  *   signal?: AbortSignal,
  *   isAlive?: () => boolean,
@@ -93,11 +94,12 @@ function reconnectDelay(baseDelayMs, maxDelayMs, attempt, signal) {
  *   baseDelayMs?: number,
  *   maxDelayMs?: number,
  * }} spec
- * @returns {Promise<void>} resolves when the server reports a terminal status
+ * @returns {Promise<void | {superseded: true}>} settles at a terminal status or a different reply
  */
 export async function attachRemoteRunStream({
   url,
   runId,
+  replyId,
   cursor = 0,
   signal,
   isAlive = () => true,
@@ -122,24 +124,47 @@ export async function attachRemoteRunStream({
       resolveLoop = resolve;
       rejectLoop = reject;
     });
+    // A disconnect can reject both the handshake and the stream before
+    // ready settles. Observe both even when the handshake fails first.
+    loopDone.catch(() => {});
     const finishLoop = (error) => {
       if (loopSettled) return;
       loopSettled = true;
       if (error) rejectLoop(asError(error));
       else resolveLoop();
     };
+    // The server sends replay batches before the initial status. Another
+    // client can continue the same run ID with a new reply while we are
+    // offline. Only advance the cursor once this subscription confirms the
+    // reply, otherwise the next turn's text would be appended to this one.
+    let replay = replyId ? [] : null;
+    let superseded = false;
+    const deliver = (events) => {
+      for (const event of Array.isArray(events) ? events : []) {
+        appliedCursor = Math.max(appliedCursor, Number(event?.remoteSequence) || 0);
+      }
+      onEvents?.(events);
+    };
     const subscription = subscribe(url, {
       runId,
       after: appliedCursor,
       signal,
       onEvents: (events) => {
-        const list = Array.isArray(events) ? events : [];
-        for (const event of list) {
-          appliedCursor = Math.max(appliedCursor, Number(event?.remoteSequence) || 0);
-        }
-        onEvents?.(events);
+        if (loopSettled) return;
+        if (replay) replay.push(events);
+        else deliver(events);
       },
       onStatus: (snapshot) => {
+        if (loopSettled) return;
+        if (snapshot?.status === 'superseded' || (replyId && snapshot?.replyId && snapshot.replyId !== replyId)) {
+          superseded = true;
+          finishLoop();
+          return;
+        }
+        if (replay) {
+          for (const batch of replay) deliver(batch);
+          replay = null;
+        }
         onStatus?.(snapshot);
         // running/waiting keep streaming; anything else is the run's final
         // word (completed, idle, error, interrupted, aborted).
@@ -147,6 +172,8 @@ export async function attachRemoteRunStream({
       },
       onError: finishLoop,
     });
+    const onAbort = () => finishLoop(abortError());
+    signal?.addEventListener('abort', onAbort, { once: true });
     let attemptError = null;
     try {
       await subscription.ready;
@@ -156,10 +183,11 @@ export async function attachRemoteRunStream({
       outageStartedAtMs = 0;
       attempt = 0;
       await loopDone;
-      return;
+      return superseded ? { superseded: true } : undefined;
     } catch (error) {
       attemptError = asError(error);
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       try { subscription.unsubscribe(); } catch { /* best effort */ }
     }
     if (signal?.aborted || !isAlive()) throw attemptError;

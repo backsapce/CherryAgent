@@ -29,7 +29,7 @@ import { assistantReplayFields } from './agent/sessionHistory';
 import { buildChatDebugExport, createChatDebugFilename } from './agent/debug';
 import { ensureDefaultSkills } from './agent/skills';
 import { ensureDefaultAgent, listAgents, updateAgentConfig } from './agents/agents';
-import { configureAutoSync, suspendAutoSync, waitForSyncIdle } from './sync/syncManager';
+import { configureAutoSync, restoreEmptySessionFile, suspendAutoSync, waitForSyncIdle } from './sync/syncManager';
 import { I18nProvider } from './i18n/index';
 import { useI18n } from './i18n/context';
 import { createT, resolveLocale } from './i18n/locales';
@@ -232,6 +232,11 @@ function expandMessagesForSandboxRuntime(messages) {
 // Long-lived tabs accumulate ids for cancelled wakeups and resumed remote
 // runs; keep these bookkeeping Sets bounded (FIFO beyond the cap).
 const BOUNDED_ID_SET_LIMIT = 500;
+
+// A continued sandbox run keeps its ID and receives a new reply ID.
+function remoteTurnKey(remote, replyId = remote.replyId) {
+  return JSON.stringify([remote.id, replyId]);
+}
 
 function addToBoundedSet(set, id) {
   set.add(id);
@@ -469,6 +474,7 @@ function App() {
   const refreshFromStorage = useCallback(async () => {
     const saveCoordinator = sessionSaveCoordinatorRef.current;
     saveCoordinator.suspend();
+    let sessionsReconciled = false;
     try {
       await config.init();
 
@@ -504,17 +510,14 @@ function App() {
       const savedSessions = withStoredSessionBodies(savedMetadata, savedBodies);
       const persistedBeforeRefresh = persistedSessionsRef.current;
       const hadDeferredSave = saveCoordinator.hasDeferredSave();
-      // The outer storage barrier already flushed the pre-operation state.
-      // Only after both storage reads succeed may we discard snapshots queued
-      // while remote/imported files were changing. If either read fails, the
-      // finally block resumes this still-pending save instead of losing it.
-      // On success, its in-memory edits participate in the three-way merge.
-      saveCoordinator.cancelScheduled();
       const previewMerge = reconcileStoredSessions(
         savedSessions,
         sessionsRef.current,
         persistedBeforeRefresh
       );
+      // Only discard pending writes after the complete read and merge have
+      // succeeded. Their in-memory edits are included in the merged view.
+      saveCoordinator.cancelScheduled();
       // The freshly loaded objects are already an immutable persisted
       // baseline. Sharing them avoids cloning the entire history during sync
       // refresh; React replaces changed session branches instead of mutating
@@ -535,8 +538,10 @@ function App() {
         return next;
       });
 
+      sessionsReconciled = true;
+
       // The non-session state below only depends on session metadata. This
-      // preview is refreshed from the same three-way merge; the functional
+      // preview uses the same version selection. The functional
       // update above remains authoritative for message content.
       const mergedSessions = previewMerge.sessions;
       const remainingIds = new Set(mergedSessions.map(({ id }) => id));
@@ -601,6 +606,11 @@ function App() {
       setSelectedAgentUrl(selectedUrl);
       selectedAgentRef.current = selectedUrl;
       setStorageVersion((prev) => prev + 1);
+    } catch (error) {
+      if (!sessionsReconciled) {
+        await saveCoordinator.deferUntilRefresh().catch((err) => console.warn('Session checkpoint failed:', err));
+      }
+      throw error;
     } finally {
       saveCoordinator.resume();
     }
@@ -901,7 +911,7 @@ function App() {
       return next;
     });
     if (remote) {
-      addToBoundedSet(resumedRemoteRunsRef.current, remote.id);
+      addToBoundedSet(resumedRemoteRunsRef.current, remoteTurnKey(remote, run?.replyId ?? storedRemote?.replyId));
       resumingWaitingRunsRef.current.delete(remote.id);
     }
     run?.controller.abort();
@@ -1014,7 +1024,7 @@ function App() {
     );
 
     if (waitingRemote) {
-      addToBoundedSet(resumedRemoteRunsRef.current, waitingRemote.id);
+      addToBoundedSet(resumedRemoteRunsRef.current, remoteTurnKey(waitingRemote));
       resumingWaitingRunsRef.current.delete(waitingRemote.id);
       const timerId = waitingRemoteTimersRef.current.get(waitingRemote.id);
       if (timerId) clearTimeout(timerId);
@@ -1290,7 +1300,7 @@ function App() {
 
       const session = sessionsRef.current.find((item) => item.id === sessionId);
       if (session?.remoteRun && !sessionRunsRef.current.has(sessionId)) {
-        addToBoundedSet(resumedRemoteRunsRef.current, session.remoteRun.id);
+        addToBoundedSet(resumedRemoteRunsRef.current, remoteTurnKey(session.remoteRun));
         resumingWaitingRunsRef.current.delete(session.remoteRun.id);
       }
       const waitingTimer = session?.remoteRun
@@ -1639,12 +1649,22 @@ function App() {
         throw new DOMException('Agent run aborted', 'AbortError');
       }
     };
+    let attachedRunId = opts.resumeRunId;
     const updateSessionsForRun = (updater) => {
+      const ownerId = attachedRunId;
       // Validate ownership when the update is enqueued. React may execute a
       // functional updater after this run has been removed from the registry;
       // checking inside the updater would then discard its terminal waiting /
       // completed state and leave the UI permanently stuck on "running".
-      runRegistry.enqueueIfCurrent(sessionId, run, () => setSessions(updater));
+      runRegistry.enqueueIfCurrent(sessionId, run, () => setSessions((previous) => {
+        // A sync can install the next turn between a replay callback and
+        // React applying it. Never let the old subscription reclaim that turn.
+        if (ownerId) {
+          const current = previous.find((item) => item.id === sessionId)?.remoteRun;
+          if (current?.id !== ownerId || (current.replyId && current.replyId !== replyId)) return previous;
+        }
+        return updater(previous);
+      }));
     };
 
     // Hydrate a lazily-unloaded session before either a fresh stream or a
@@ -1740,10 +1760,19 @@ function App() {
         ? createSessionRunOutcome(replyId, terminalStatus, lastRemoteEventSequence)
         : null;
       updateSessionsForRun((prev) => {
+        if (remoteExecution) {
+          const saved = findSessionReply(prev.find((session) => session.id === sessionId)?.messages, replyId);
+          if (saved?.remoteEventSequence > (replyFields.remoteEventSequence || 0)) return prev;
+        }
         const next = prev.map((c) =>
           c.id === sessionId
             ? {
                 ...c,
+                // Publish the rendered text and its position together, even
+                // when the tab is backgrounded between animation frames.
+                ...(remoteExecution && c.remoteRun?.replyId === replyId
+                  && replyFields.remoteEventSequence > (c.remoteRun.sequence || 0)
+                  ? { remoteRun: { ...c.remoteRun, sequence: replyFields.remoteEventSequence } } : {}),
                 // Lifecycle/text-start events legitimately flush before any
                 // text exists. Keep the last meaningful preview in that gap.
                 lastMessage: preview.trim() ? preview.slice(0, 60) : c.lastMessage,
@@ -1998,25 +2027,28 @@ function App() {
           }
         }
         run.remoteRun = { id: remoteRun.id, url: sandboxUrl };
+        attachedRunId = remoteRun.id;
         // The assistant reply and its applied event cursor are persisted in one
         // object. Seed the reducer from that reply and replay only later events;
         // the live subscription pushes everything after it.
         let remoteEventCursor = Math.max(remoteEventReplay.cursor, continueEventBoundary);
         const persistRemoteSnapshot = () => {
-          updateSessionsForRun((prev) => prev.map((session) => session.id === sessionId ? {
-            ...session,
-            remoteRun: {
-              id: remoteRun.id,
-              url: sandboxUrl,
-              replyId,
-              status: remoteRun.status,
-              sequence: Number(remoteRun.sequence) || remoteEventCursor,
-              ...(remoteRun.wakeup ? { wakeup: remoteRun.wakeup } : {}),
-              ...(remoteRun.status === 'idle'
-                ? { syncedMessageCount: sessionMessages.length + 1 }
-                : {}),
-            },
-          } : session));
+          const snapshot = {
+            id: remoteRun.id,
+            url: sandboxUrl,
+            replyId,
+            status: remoteRun.status,
+            sequence: Math.max(Number(remoteRun.sequence) || 0, remoteEventCursor),
+            ...(remoteRun.wakeup ? { wakeup: remoteRun.wakeup } : {}),
+            ...(remoteRun.status === 'idle'
+              ? { syncedMessageCount: sessionMessages.length + (seedReply ? 0 : 1) }
+              : {}),
+          };
+          updateSessionsForRun((prev) => prev.map((session) => {
+            if (session.id !== sessionId) return session;
+            if (session.remoteRun?.id === snapshot.id && session.remoteRun.sequence > snapshot.sequence) return session;
+            return { ...session, remoteRun: snapshot };
+          }));
         };
         // Live event stream replaces the old 750ms poll: replays everything
         // past the persisted cursor, then pushes coalesced deltas and status
@@ -2027,9 +2059,10 @@ function App() {
         // server-side, so the stream reattaches from the persisted cursor
         // while the UI shows a reconnect notice, until the server reports a
         // definitive status.
-        await attachRemoteRunStream({
+        const attachment = await attachRemoteRunStream({
           url: sandboxUrl,
           runId: remoteRun.id,
+          replyId,
           cursor: remoteEventCursor,
           signal: run.controller.signal,
           isAlive: isRunCurrent,
@@ -2040,7 +2073,6 @@ function App() {
               applyStreamEvent(event);
               remoteEventCursor = Math.max(remoteEventCursor, Number(event.remoteSequence) || 0);
             }
-            persistRemoteSnapshot();
           },
           onStatus: (snapshot) => {
             if (run.controller.signal.aborted || !isRunCurrent()) return;
@@ -2058,6 +2090,14 @@ function App() {
           },
         });
         assertRunActive();
+        if (attachment?.superseded) {
+          // The next turn belongs to a different reply. Release the old
+          // running indicator while waiting for its session to sync.
+          updateSessionsForRun((prev) => prev.map((session) => session.id === sessionId
+            ? { ...session, remoteRun: { ...session.remoteRun, status: 'superseded', wakeup: null } }
+            : session));
+          return { status: 'superseded' };
+        }
         if (!['completed', 'waiting', 'idle'].includes(remoteRun.status)) {
           confirmedRemoteFailureStatus = remoteRun.status;
           if (remoteRun.status === 'interrupted') {
@@ -2411,34 +2451,35 @@ function App() {
   // server owns execution; this effect only rebuilds UI state from its log.
   useEffect(() => {
     if (!loaded || factoryResetInProgressRef.current) return;
-    const scheduleRetry = (runId, delayMs = REMOTE_RESUME_RETRY_MS) => {
+    const scheduleRetry = (turnKey, delayMs = REMOTE_RESUME_RETRY_MS) => {
       if (factoryResetInProgressRef.current) return;
-      if (remoteResumeRetryTimersRef.current.has(runId)) return;
+      if (remoteResumeRetryTimersRef.current.has(turnKey)) return;
       const timerId = setTimeout(() => {
-        remoteResumeRetryTimersRef.current.delete(runId);
+        remoteResumeRetryTimersRef.current.delete(turnKey);
         if (factoryResetInProgressRef.current) return;
-        resumedRemoteRunsRef.current.delete(runId);
+        resumedRemoteRunsRef.current.delete(turnKey);
         setRemoteResumeVersion((version) => version + 1);
       }, Math.max(REMOTE_RESUME_RETRY_MS, Number(delayMs) || 0));
-      remoteResumeRetryTimersRef.current.set(runId, timerId);
+      remoteResumeRetryTimersRef.current.set(turnKey, timerId);
     };
     const resumable = sessions.filter((session) => (
       ['running', 'waiting'].includes(session.remoteRun?.status)
       && !deletedSessionIdsRef.current.has(session.id)
-      && !resumedRemoteRunsRef.current.has(session.remoteRun.id)
+      && !resumedRemoteRunsRef.current.has(remoteTurnKey(session.remoteRun))
       && !sessionRunsRef.current.has(session.id)
       && !pendingStreamStartsRef.current.has(session.id)
       && !sessionStopPromisesRef.current.has(session.id)
     ));
     for (const session of resumable) {
       const sessionIncarnation = sessionIncarnationsRef.current.get(session.id) || 0;
-      addToBoundedSet(resumedRemoteRunsRef.current, session.remoteRun.id);
+      const turnKey = remoteTurnKey(session.remoteRun);
+      addToBoundedSet(resumedRemoteRunsRef.current, turnKey);
       void (async () => {
         try {
           const storageGeneration = sessionStorageGenerationRef.current;
           const readMessages = session.messages || await loadSessionMessages(session.id, { immutable: true });
           if (sessionStorageGenerationRef.current !== storageGeneration) {
-            scheduleRetry(session.remoteRun.id);
+            scheduleRetry(turnKey);
             return;
           }
           const currentSession = sessionsRef.current.find((item) => item.id === session.id);
@@ -2446,13 +2487,13 @@ function App() {
             factoryResetInProgressRef.current
             || deletedSessionIdsRef.current.has(session.id)
             || (sessionIncarnationsRef.current.get(session.id) || 0) !== sessionIncarnation
-            || !currentSession
-            || currentSession.remoteRun?.id !== session.remoteRun.id
+            || !['running', 'waiting'].includes(currentSession?.remoteRun?.status)
+            || remoteTurnKey(currentSession.remoteRun) !== turnKey
             || sessionRunsRef.current.has(session.id)
             || pendingStreamStartsRef.current.has(session.id)
             || sessionStopPromisesRef.current.has(session.id)
           ) {
-            resumedRemoteRunsRef.current.delete(session.remoteRun.id);
+            resumedRemoteRunsRef.current.delete(turnKey);
             return;
           }
           const runMessages = currentSession.messages || readMessages;
@@ -2473,11 +2514,11 @@ function App() {
             (!outcome || outcome.status === 'retryable-error')
             && !factoryResetInProgressRef.current
           ) {
-            scheduleRetry(session.remoteRun.id, outcome?.retryDelayMs);
+            scheduleRetry(turnKey, outcome?.retryDelayMs);
           }
         } catch (error) {
           console.warn('Remote agent run resume failed:', error);
-          if (!factoryResetInProgressRef.current) scheduleRetry(session.remoteRun.id);
+          if (!factoryResetInProgressRef.current) scheduleRetry(turnKey);
         }
       })();
     }
@@ -2649,7 +2690,7 @@ function App() {
       let startAfter;
       if (canSupersedeRemoteRun(supersededRemote)) {
         startAfter = abortRemoteAgentRunBestEffort(supersededRemote.url, supersededRemote.id);
-        addToBoundedSet(resumedRemoteRunsRef.current, supersededRemote.id);
+        addToBoundedSet(resumedRemoteRunsRef.current, remoteTurnKey(supersededRemote));
         resumingWaitingRunsRef.current.delete(supersededRemote.id);
         const waitingTimer = waitingRemoteTimersRef.current.get(supersededRemote.id);
         if (waitingTimer) clearTimeout(waitingTimer);
@@ -3140,6 +3181,21 @@ function App() {
     }
   }, [appT, initError]);
 
+  const handleStartupRepair = useCallback(async () => {
+    if (startupRecoveryBusyRef.current || !initError?.emptySessionPath) return;
+    startupRecoveryBusyRef.current = true;
+    setStartupRecoveryBusy('repair');
+    setStartupRecoveryError(null);
+    try {
+      await restoreEmptySessionFile(initError.emptySessionPath);
+      window.location.reload();
+    } catch {
+      setStartupRecoveryError(appT('startup.repairFailed'));
+      startupRecoveryBusyRef.current = false;
+      setStartupRecoveryBusy(null);
+    }
+  }, [appT, initError]);
+
   const handleStartupFactoryReset = useCallback(async () => {
     if (startupRecoveryBusyRef.current) return;
     if (!window.confirm(
@@ -3177,12 +3233,13 @@ function App() {
   if (!loaded) {
     const diagnostic = initError?.diagnostic;
     const cloud = diagnostic?.category === 'cloud';
+    const canRepair = initError?.emptySessionPath && config.get('sync.enabled');
     return <div className="app" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column' }}>
       {initError ? (
         <div style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: '95vh', overflow: 'auto', textAlign: 'center' }}>
           <h2 style={{ margin: '0 0 8px' }}>{appT('startup.paused')}</h2>
           <p role="alert" style={{ color: 'var(--color-error)', margin: 0 }}>
-            {appT(`startup.${diagnostic.category}`)}
+            {appT(canRepair ? 'startup.emptyFile' : `startup.${diagnostic.category}`)}
           </p>
           <p style={{ margin: '12px 0 0', lineHeight: 1.5 }}>{appT('startup.protected')}</p>
           <small>{diagnostic.stage} · {diagnostic.error}{diagnostic.status && ` · HTTP ${diagnostic.status}`}</small>
@@ -3207,6 +3264,13 @@ function App() {
             >
               {appT('message.retry')}
             </button>
+            {canRepair && <button
+              disabled={Boolean(startupRecoveryBusy)}
+              onClick={handleStartupRepair}
+              style={{ padding: '8px 16px', borderRadius: 6, border: '1px solid var(--color-border)', background: 'var(--color-surface)', cursor: startupRecoveryBusy ? 'default' : 'pointer' }}
+            >
+              {appT(startupRecoveryBusy === 'repair' ? 'startup.repairing' : 'startup.repair')}
+            </button>}
             <button
               disabled={Boolean(startupRecoveryBusy)}
               onClick={handleStartupBackup}

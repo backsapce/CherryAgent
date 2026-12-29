@@ -8,6 +8,7 @@ import yaml from 'js-yaml';
 import { getWorkspaceDirName } from '../agents/agents.js';
 import {
   immutableSessionData,
+  incompleteSessionViews,
   isImmutableSessionData,
   reconcileSessionRecoveryJournal,
   snapshotSessions,
@@ -56,7 +57,6 @@ export class ZipImportValidationError extends Error {
 const syncHooks = new Set();
 let sessionMetadataWriteSnapshot = null;
 const sessionMessageWriteSnapshots = new Map();
-const incompleteSessionViews = new WeakMap();
 const cloudSessionViews = new WeakMap();
 let sessionWriteCacheRoot = null;
 const agentWorkspaceMutationQueues = new Map();
@@ -235,14 +235,14 @@ async function resolveDirectoryPath(pathParts, options = {}) {
  * Whether a file exists at a path, without reading its content. Resolving
  * only the handle keeps this at one round trip per path segment on mobile.
  */
-export async function pathFileExists(localPath) {
+export async function pathFileExists(localPath, { nonEmpty = false } = {}) {
   const parts = pathParts(localPath);
   const filename = parts.pop();
   let dir;
   try {
     dir = parts.length > 0 ? await getExistingDirectory(...parts) : await getRootDir();
-    await dir.getFileHandle(filename);
-    return true;
+    const handle = await dir.getFileHandle(filename);
+    return !nonEmpty || (await handle.getFile()).size > 0;
   } catch (error) {
     if (isMissingFileSystemEntry(error) || isNotAFileError(error)) return false;
     throw error;
@@ -288,6 +288,7 @@ function isDirectoryNotEmptyError(error) {
 }
 
 const MISSING_SESSION_JSON = Symbol('missing-session-json');
+const EMPTY_SESSION_JSON = Symbol('empty-session-json');
 
 async function readSessionJSON(dirHandle, filename) {
   let fileHandle;
@@ -298,6 +299,10 @@ async function readSessionJSON(dirHandle, filename) {
     throw error;
   }
   const file = await fileHandle.getFile();
+  // OPFS creates an empty destination before the first writable closes.
+  // An interrupted creation must not shadow a verified cloud copy or be
+  // mistaken for an intentionally empty conversation (serialized as []).
+  if (file.size === 0) return EMPTY_SESSION_JSON;
   const text = await file.text();
   try {
     return JSON.parse(text);
@@ -834,8 +839,38 @@ function validateRecoverySessions(sessions, label) {
   }
 }
 
+function emptySessionFileError(path) {
+  return Object.assign(new Error(`Session storage is empty in ${path}`), { code: 'EMPTY_SESSION_FILE', path });
+}
+
+// Startup recovery may only fill an interrupted first write. Re-open the
+// original handle without create, and recheck under the writable lock in
+// case another tab completed the file while the cloud payload was in flight.
+export async function fillEmptySessionFile(path, data) {
+  if (path === SESSION_FILE) {
+    validateRecoverySessions(data, 'index');
+  } else if (!isSessionBodyPath(path) || !parseHotFileBody(await expandSessionBody(data))) {
+    throw new Error('Invalid session recovery file');
+  }
+  const parts = pathParts(path);
+  const name = parts.pop();
+  const dir = parts.length ? await getExistingDirectory(...parts) : await getRootDir();
+  const handle = await dir.getFileHandle(name);
+  const writable = await handle.createWritable({ mode: 'exclusive' });
+  try {
+    if ((await handle.getFile()).size !== 0) throw new Error('Session file changed during recovery');
+    await writable.write(JSON.stringify(data, null, 2));
+    await writable.close();
+    invalidateSessionWriteSnapshot(path);
+  } catch (error) {
+    try { await writable.abort?.(); } catch { /* preserve the original error */ }
+    throw error;
+  }
+}
+
 async function loadSessionIndex(root) {
   let sessions = await readSessionJSON(root, SESSION_FILE);
+  if (sessions === EMPTY_SESSION_JSON) throw emptySessionFileError(SESSION_FILE);
   const loadedPrimaryIndex = sessions !== MISSING_SESSION_JSON;
   if (sessions === MISSING_SESSION_JSON) {
     for (const legacyFile of LEGACY_CONVERSATION_FILES) {
@@ -986,7 +1021,8 @@ export async function saveSessionFolders(folders) {
 async function cloudIndex() {
   let state;
   try {
-    state = JSON.parse(await readPathText('.sync/state.json'));
+    const file = await readPathBlob('.sync/state.json');
+    if (file.size) state = JSON.parse(await file.text());
   } catch (error) {
     if (!isMissingFileSystemEntry(error)) throw error;
   }
@@ -1025,21 +1061,20 @@ async function deleteCloudPaths(paths, index) {
  * versioned envelope whose chunks list references sealed gzip archives.
  */
 async function readSessionHotBody(sessionDir, id, getIndex) {
-  let parsed = await readSessionJSON(sessionDir, `${id}.json`);
   let index;
-  if (parsed === MISSING_SESSION_JSON) {
-    index = await getIndex();
-    const file = await cloudBlob(`${SESSIONS_DIR}/${id}.json`, index);
-    if (file) parsed = JSON.parse(await file.text());
-  }
+  const readBody = async (dir, path) => {
+    const local = await readSessionJSON(dir, `${id}.json`);
+    if (local !== MISSING_SESSION_JSON && local !== EMPTY_SESSION_JSON) return local;
+    index ||= await getIndex();
+    const file = await cloudBlob(path, index);
+    if (file) return JSON.parse(await file.text());
+    if (local === EMPTY_SESSION_JSON) throw emptySessionFileError(path);
+    return MISSING_SESSION_JSON;
+  };
+  let parsed = await readBody(sessionDir, `${SESSIONS_DIR}/${id}.json`);
   const loadedPrimaryMessages = parsed !== MISSING_SESSION_JSON;
   if (!loadedPrimaryMessages) {
-    const legacyDir = await getDirectory(LEGACY_MESSAGES_DIR);
-    parsed = await readSessionJSON(legacyDir, `${id}.json`);
-    if (parsed === MISSING_SESSION_JSON) {
-      const file = await cloudBlob(`${LEGACY_MESSAGES_DIR}/${id}.json`, index);
-      if (file) parsed = JSON.parse(await file.text());
-    }
+    parsed = await readBody(await getDirectory(LEGACY_MESSAGES_DIR), `${LEGACY_MESSAGES_DIR}/${id}.json`);
   }
   return { parsed: await expandSessionBody(parsed), compressed: isCompressedSessionBody(parsed), loadedPrimaryMessages, index };
 }
@@ -1071,8 +1106,8 @@ async function loadArchiveChunks(id, envelopeChunks, index) {
         if (!isMissingFileSystemEntry(error)) throw error;
       }
     }
-    const local = Boolean(file);
-    if (!file) {
+    const local = Boolean(file?.size);
+    if (!local) {
       index ||= await cloudIndex();
       file = await cloudBlob(`${SESSIONS_DIR}/${id}/${name}`, index);
     }
@@ -1180,7 +1215,7 @@ async function writeSessionBody(sessionDir, id, messages, baseline) {
 
   // The current envelope identifies candidates for reuse. Check the actual
   // files too: the envelope and chunks can be written independently by sync.
-  const previousText = await readText(sessionDir, `${id}.json`);
+  const previousText = (await readText(sessionDir, `${id}.json`)) || null;
   const stored = previousText ? JSON.parse(previousText) : null;
   const loadedCloud = cloudSessionViews.get(baseline) || cloudSessionViews.get(before);
   if (loadedCloud && previousText == null) {
@@ -1367,7 +1402,14 @@ export async function readSessionRecoveryJournal() {
   } catch (error) {
     throw sessionRecoveryError('file is not valid JSON', error);
   }
-  return validateSessionRecoveryJournal(journal);
+  validateSessionRecoveryJournal(journal);
+  if (Array.isArray(journal.incompleteIds)) {
+    const ids = new Set(journal.incompleteIds);
+    for (const { id, messages } of journal.baseline) {
+      if (Array.isArray(messages) && ids.has(id)) incompleteSessionViews.set(messages, []);
+    }
+  }
+  return journal;
 }
 
 export async function writeSessionRecoveryJournal({ baseline, sessions }) {
@@ -1380,10 +1422,13 @@ export async function writeSessionRecoveryJournal({ baseline, sessions }) {
   // A checkpoint already includes the last loaded messages. Associate only
   // their known versions, never the current (possibly newer) sync state.
   const cloudVersions = [];
+  const incompleteIds = [];
   for (const { id, messages } of baseline) {
+    if (incompleteSessionViews.has(messages)) incompleteIds.push(id);
     const version = cloudSessionViews.get(messages);
     if (version) cloudVersions.push({ id, hash: version.hash, compressed: version.compressed });
   }
+  if (incompleteIds.length) journal.incompleteIds = incompleteIds;
   if (cloudVersions.length) journal.cloudVersions = cloudVersions;
   const text = JSON.stringify(journal);
   const byteLength = new TextEncoder().encode(text).byteLength;
@@ -1404,7 +1449,7 @@ export async function cloudRecoveryBodies(journal) {
     const messages = byId.get(version?.id);
     if (!Array.isArray(messages)) continue;
     const path = `${SESSIONS_DIR}/${version.id}.json`;
-    if (!version.hash || files.get(path)?.hash !== version.hash || await pathFileExists(path)) continue;
+    if (!version.hash || files.get(path)?.hash !== version.hash || await pathFileExists(path, { nonEmpty: true })) continue;
     const view = immutableSessionData(messages);
     const chunks = [...files.keys()].filter((name) => name.startsWith(`${SESSIONS_DIR}/${version.id}/`))
       .map((name) => name.split('/').at(-1));

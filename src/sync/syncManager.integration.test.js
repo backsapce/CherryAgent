@@ -4,7 +4,8 @@ import yaml from 'js-yaml';
 import { createAgent, ensureDefaultAgent } from '../agents/agents.js';
 import { loadStartupSessions } from '../sessionStartup.js';
 import config from '../config/config.js';
-import { immutableSessionData } from '../sessionRefresh.js';
+import { immutableSessionData, reconcileStoredSessions } from '../sessionRefresh.js';
+import { createSessionSaveCoordinator } from '../sessionPersistence.js';
 import { normalizeSessionArchive, sessionArchivePolicy } from './sessionCloud.js';
 import {
   cloudRecoveryBodies,
@@ -34,8 +35,10 @@ import {
   prepareSessionArchiveChange,
   pullSync,
   pushSync,
+  restoreEmptySessionFile,
   subscribeSyncStatus,
   syncNow,
+  syncResultChangedLocal,
   testSyncConnection,
 } from './syncManager.js';
 import { objectKey } from './s3Backend.js';
@@ -420,6 +423,88 @@ test('a truncated semantic sync state fails closed without touching local or rem
   } finally {
     restoreBackend();
   }
+});
+
+test('a first write interrupted before close can be retried without uploading empty session files', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) await t.test(sync.providerPreset, async () => {
+    const backend = new MemoryBackend();
+    const restore = installBackend(backend);
+    const messages = Array.from({ length: 210 }, (_, i) => ({ id: `m${i}`, content: `message ${i}` }));
+    try {
+      useMemoryOpfs();
+      await saveSessions([{ id: 'chat', messages }]);
+      await syncNow(sync);
+      useMemoryOpfs();
+      // OPFS creates the destination immediately, then swaps in its contents
+      // only at close(). Simulate the browser dying before that swap.
+      await writePathText('.sync/state.json', '', { internal: true });
+      await writePathText('session.json', '', { internal: true });
+      await writePathText('sessions/chat.json', '', { internal: true });
+      await writePathText('sessions/chat/c0000.json.gz', '', { internal: true });
+      backend.resetRequests();
+      await pushSync(sync);
+      assert.equal(backend.countPayloadPuts(), 0);
+      await syncNow(sync);
+      assert.equal((await loadSessionMetadata())[0].id, 'chat');
+      assert.deepEqual(await loadSessionMessages('chat'), messages);
+      assert.equal(backend.countPayloadPuts(), 0);
+      assert.equal(syncResultChangedLocal(await syncNow(sync)), false);
+
+      // A previous sync may already know the current remote revision.
+      await writePathText('sessions/chat.json', '', { internal: true });
+      await syncNow(sync);
+      assert.deepEqual(await loadSessionMessages('chat'), messages);
+      await writePathText('sessions/chat.json', '{broken', { internal: true });
+      await assert.rejects(syncNow(sync), SyntaxError);
+      assert.equal(await readPathText('sessions/chat.json'), '{broken');
+    } finally { restore(); }
+  });
+});
+
+test('startup can restore only the interrupted file while preserving the journal and unrelated local data', async () => {
+  const backend = new MemoryBackend();
+  const restore = installBackend(backend);
+  const sync = { ...SYNC_CONFIG, enabled: true };
+  const initial = { id: 'private-chat', title: 'private', messages: [{ id: 'm1', content: 'original' }] };
+  const path = 'sessions/private-chat.json';
+  const draft = { ...initial, messages: [...initial.messages, { id: 'm2', content: 'draft' }] };
+  try {
+    useMemoryOpfs();
+    await saveSessions([initial]);
+    await syncNow(sync);
+    useMemoryOpfs();
+    await config.init();
+    await config.set('sync', sync);
+    await writePathText('session.json', '', { internal: true });
+    await writePathText(path, '', { internal: true });
+    await writePathText('files/local.txt', 'keep');
+    await writeSessionRecoveryJournal({ baseline: [initial], sessions: [draft] });
+    const journal = await readPathText('.sync/session-recovery.json');
+    backend.resetRequests();
+    await assert.rejects(loadStartupSessions(), ({ failure }) => failure.emptySessionPath === 'session.json');
+    await restoreEmptySessionFile('session.json');
+    await assert.rejects(loadStartupSessions(), ({ failure }) => {
+      assert.doesNotMatch(JSON.stringify(failure.diagnostic), /private/);
+      return failure.emptySessionPath === path;
+    });
+    const key = backend.json(objectKey(sync, CURRENT_MANIFEST_FILE)).files[path].yjsKey;
+    const bytes = backend.objects.get(key);
+    backend.objects.set(key, new Uint8Array(bytes.length));
+    await assert.rejects(restoreEmptySessionFile(path), /integrity/);
+    assert.equal(await readPathText(path), '');
+    backend.objects.set(key, bytes);
+    await restoreEmptySessionFile(path);
+    const { sessions } = await loadStartupSessions();
+    assert.deepEqual(sessions, [draft]);
+    await writePathText(path, 'concurrent edit', { internal: true });
+    await assert.rejects(restoreEmptySessionFile(path), /changed during recovery/);
+    await assert.rejects(restoreEmptySessionFile('config.yaml'), /unavailable/);
+    assert.equal(await readPathText(path), 'concurrent edit');
+    assert.equal(await readPathText('files/local.txt'), 'keep');
+    assert.equal(await readPathText('.sync/session-recovery.json'), journal);
+    assert.equal(backend.count('putJson') + backend.count('putBytes'), 0);
+    assert.ok(await pathMissing('.sync/state.json'));
+  } finally { restore(); }
 });
 
 test('identical raw files share one upload and one download per sync run', async () => {
@@ -1519,10 +1604,7 @@ test('secret scrub survives a manifest CAS retry without persisting an optimisti
     await syncNow(SYNC_CONFIG);
 
     const localConfig = yaml.load(await readPathText(path));
-    assert.equal(localConfig.localOnly, true);
-    // The merged config is written locally and uploaded as-is: the remote
-    // credentials win this three-way merge, so every device converges on the
-    // same synced config.
+    assert.deepEqual(localConfig, secretData);
     assert.deepEqual(localConfig.sync, {
       accessKeyId: 'remote-ak',
       secretAccessKey: 'remote-secret',
@@ -1533,8 +1615,11 @@ test('secret scrub survives a manifest CAS retry without persisting an optimisti
       accessKeyId: 'remote-ak',
       secretAccessKey: 'remote-secret',
     });
-    assert.equal(backend.count('putBytes', sanitized.yjsKey), 1);
-    assert.equal(backend.objects.has(secretKey), false);
+    // The winning config is already stored at this key. Cleanup must not
+    // remove the winner, even when the commit has to be retried.
+    assert.equal(backend.count('putBytes', sanitized.yjsKey), 0);
+    assert.equal(sanitized.yjsKey, secretKey);
+    assert.equal(backend.objects.has(secretKey), true);
     assert.deepEqual(
       JSON.parse(await readPathText('.sync/state.json')).pendingSensitiveDeletes,
       {}
@@ -1854,14 +1939,14 @@ test('two legacy structured shard heads consolidate without creating an invalid 
 
     useMemoryOpfs();
     await syncNow(OSS_SYNC_CONFIG);
-    assert.deepEqual(JSON.parse(await readPathText(path)), { left: 1, right: 2 });
+    assert.deepEqual(JSON.parse(await readPathText(path)), fromB);
     const shardKeys = [...backend.objects.keys()].filter((key) => key.startsWith(shardPrefix));
     assert.equal(shardKeys.length, 1);
     assert.equal(backend.json(shardKeys[0]).integrityVersion, 3);
 
     useMemoryOpfs();
     await pullSync(OSS_SYNC_CONFIG);
-    assert.deepEqual(JSON.parse(await readPathText(path)), { left: 1, right: 2 });
+    assert.deepEqual(JSON.parse(await readPathText(path)), fromB);
   } finally {
     restoreBackend();
   }
@@ -1947,6 +2032,76 @@ test('manifest CAS conflict reloads and preserves disjoint remote and local addi
   }
 });
 
+test('a failed or retried push rebases pending phone edits on the completed pull before saves resume', async (t) => {
+  for (const fault of ['offline', 'conflict']) await t.test(fault, async () => {
+    const backend = new MemoryBackend();
+    const restore = installBackend(backend);
+    const original = { id: 'chat', title: 'old', messages: [{ id: 'm1', content: 'initial' }] };
+    const continuation = [...original.messages, { id: 'm2', content: 'next question' }, { id: 'm3', content: 'answer' }];
+    const coordinator = createSessionSaveCoordinator({ save: saveSessions, snapshot: immutableSessionData });
+    try {
+      const desktop = useMemoryOpfs();
+      await saveSessions([original]);
+      await syncNow(SYNC_CONFIG);
+      const phone = useMemoryOpfs();
+      await pullSync(SYNC_CONFIG);
+      const baseline = immutableSessionData([original]);
+      const current = immutableSessionData([{ ...original, title: 'phone rename' }]);
+      useMemoryOpfs(desktop);
+      await saveSessions([{ ...original, messages: continuation }]);
+      await syncNow(SYNC_CONFIG);
+      useMemoryOpfs(phone);
+      await writePathText('files/phone.txt', 'force a commit');
+      const release = await coordinator.beginBarrier();
+      let refreshed = 0;
+      backend.beforeManifestPut = () => {
+        coordinator.schedule(current, baseline);
+        throw fault === 'conflict' ? preconditionError() : new Error('offline');
+      };
+      try {
+        const sync = syncNow(SYNC_CONFIG, { onStorageRestored: async () => {
+          assert.equal(coordinator.isSuspended(), true);
+          const saved = immutableSessionData([{ ...original, messages: await loadSessionMessages('chat') }]);
+          const { sessions } = reconcileStoredSessions(saved, current, baseline);
+          coordinator.cancelScheduled();
+          coordinator.schedule(sessions, saved);
+          refreshed++;
+        } });
+        if (fault === 'offline') await assert.rejects(sync, /offline/);
+        else assert.equal(syncResultChangedLocal(await sync), true);
+      } finally { release(); }
+      await coordinator.flush();
+      await syncNow(SYNC_CONFIG);
+      useMemoryOpfs();
+      await pullSync(SYNC_CONFIG);
+      assert.deepEqual(await loadSessionMessages('chat'), continuation);
+      assert.equal((await loadSessionMetadata())[0].title, 'phone rename');
+      assert.equal(refreshed, 1);
+    } finally {
+      coordinator.cancelScheduled();
+      restore();
+    }
+  });
+});
+
+test('a failed refresh is retried on an unchanged pull and skipped after success', async () => {
+  const restore = installBackend(new MemoryBackend());
+  try {
+    useMemoryOpfs();
+    await saveSessions([{ id: 'chat', messages: [{ id: 'm1' }] }]);
+    await syncNow(SYNC_CONFIG);
+    useMemoryOpfs();
+    let calls = 0;
+    const onStorageRestored = async () => {
+      if (++calls === 1) throw new Error('temporary read failure');
+    };
+    await assert.rejects(pullSync(SYNC_CONFIG, { onStorageRestored }), /temporary read failure/);
+    await pullSync(SYNC_CONFIG, { onStorageRestored });
+    await pullSync(SYNC_CONFIG, { onStorageRestored });
+    assert.equal(calls, 2);
+  } finally { restore(); }
+});
+
 test('a CAS retry never republishes the raw snapshot downloaded before the conflict', async () => {
   useMemoryOpfs();
   const backend = new MemoryBackend();
@@ -1993,7 +2148,334 @@ test('a CAS retry never republishes the raw snapshot downloaded before the confl
   }
 });
 
-test('concurrent raw edits preserve both versions without overwriting the remote head', async () => {
+test('a completed download never becomes a phone edit when a sibling transfer fails', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const sync = { ...SYNC_CONFIG, maxConcurrentRequests: 1 };
+  const key = objectKey(sync, CURRENT_MANIFEST_FILE);
+  const path = 'files/a.txt';
+  const sibling = 'files/b.txt';
+  const remote = async (value, date) => {
+    const entry = await rawManifestEntry(path, value, new Date(date).toISOString());
+    store.objects.set(entry.objectKey, new TextEncoder().encode(value));
+    const other = await rawManifestEntry(sibling, 'b');
+    store.setJson(key, { version: 2, files: { [path]: entry, [sibling]: other } });
+    return other.objectKey;
+  };
+  try {
+    useMemoryOpfs();
+    const other = await remote('first', 100);
+    let refreshed = 0;
+    await assert.rejects(pullSync(sync, { onStorageRestored: async () => { refreshed++; } }), /missing/);
+    assert.equal(refreshed, 1);
+    assert.equal(await readPathText(path), 'first');
+    await remote('second', 200);
+    store.objects.set(other, new TextEncoder().encode('b'));
+    await syncNow(sync);
+    assert.equal(await readPathText(path), 'second');
+    assert.equal(store.json(key).files[path].hash, await sha256Text('second'));
+  } finally { restore(); }
+});
+
+test('a manifest retry compares the original JSON edit time before formatting', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const key = objectKey(SYNC_CONFIG, CURRENT_MANIFEST_FILE);
+  const path = 'files/settings.json';
+  try {
+    const first = useMemoryOpfs();
+    await writePathText(path, '{"base":1}');
+    await syncNow(SYNC_CONFIG);
+    const second = useMemoryOpfs();
+    await pullSync(SYNC_CONFIG);
+    await writePathText(path, '{"older":1}');
+    useMemoryOpfs(first);
+    const before = store.json(key);
+    await writePathText(path, '{"latest":2}');
+    await syncNow(SYNC_CONFIG);
+    const after = store.json(key);
+    store.setJson(key, before);
+    store.beforeManifestPut = () => {
+      store.setJson(key, after);
+      throw preconditionError();
+    };
+    useMemoryOpfs(second);
+    await syncNow(SYNC_CONFIG);
+    assert.deepEqual(JSON.parse(await readPathText(path)), { latest: 2 });
+    assert.equal(store.json(key).files[path].updatedAt, after.files[path].updatedAt);
+  } finally { restore(); }
+});
+
+test('push resolves the session list together with changed bodies without pulling unrelated files', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) await t.test(sync.providerPreset, async () => {
+    const restore = installBackend(new MemoryBackend());
+    const chat = (id, sequence) => ({ id, updatedAtMs: sequence, remoteRun: { id, replyId: 'r', sequence },
+      messages: [{ id: 'r', content: `${id} ${sequence}`, remoteEventSequence: sequence }] });
+    try {
+      const desktop = useMemoryOpfs();
+      const before = [chat('a', 1), chat('b', 1)];
+      await saveSessions(before);
+      await syncNow(sync);
+      const phone = useMemoryOpfs();
+      await pullSync(sync);
+      useMemoryOpfs(desktop);
+      await saveSessions([chat('a', 2), before[1], chat('new', 1)]);
+      await writePathText('files/desktop-only.txt', 'new');
+      await syncNow(sync);
+      useMemoryOpfs(phone);
+      await saveSessions([before[0], chat('b', 3)]);
+      await pushSync(sync);
+      const check = async () => {
+        const sessions = await loadSessionMetadata();
+        assert.equal(sessions.length, 3);
+        for (const { id, remoteRun } of sessions) assert.deepEqual(await loadSessionMessages(id), chat(id, remoteRun.sequence).messages);
+      };
+      await check();
+      assert.ok(await pathMissing('files/desktop-only.txt'));
+      useMemoryOpfs();
+      await pullSync(sync);
+      await check();
+    } finally { restore(); }
+  });
+});
+
+test('a prior deletion cannot make an unchanged push republish an obsolete session list', async () => {
+  const restore = installBackend(new MemoryBackend());
+  try {
+    const desktop = useMemoryOpfs();
+    const first = { id: 'first', messages: [{ id: '1' }] };
+    const second = { id: 'new', messages: [{ id: '2' }] };
+    await saveSessions([first, { id: 'removed', messages: [] }]);
+    await syncNow(SYNC_CONFIG);
+    await deleteSession([first], 'removed');
+    await __syncInternals.rememberDeletedPaths(['sessions/removed.json'], SYNC_CONFIG);
+    await syncNow(SYNC_CONFIG);
+    const phone = useMemoryOpfs();
+    await pullSync(SYNC_CONFIG);
+    useMemoryOpfs(desktop);
+    await saveSessions([first, second]);
+    await syncNow(SYNC_CONFIG);
+    useMemoryOpfs(phone);
+    await pushSync(SYNC_CONFIG);
+    useMemoryOpfs();
+    await pullSync(SYNC_CONFIG);
+    assert.deepEqual((await loadSessionMetadata()).map(({ id }) => id).sort(), ['first', 'new']);
+  } finally { restore(); }
+});
+
+test('the persisted reply cursor settles a race where the run status arrived before the animation frame', async () => {
+  const restore = installBackend(new MemoryBackend());
+  const chat = (seq) => ({ id: 'chat', updatedAtMs: 100,
+    remoteRun: { id: 'run', sequence: 23, replyId: 'r', status: 'running' },
+    messages: [{ id: 'r', content: `step ${seq}`, remoteEventSequence: seq }] });
+  try {
+    const phone = useMemoryOpfs();
+    await saveSessions([chat(20)]);
+    await syncNow(SYNC_CONFIG);
+    const desktop = useMemoryOpfs();
+    await pullSync(SYNC_CONFIG);
+    await saveSessions([chat(23)]);
+    await syncNow(SYNC_CONFIG);
+    useMemoryOpfs(phone);
+    await saveSessions([chat(21)]);
+    await syncNow(SYNC_CONFIG);
+    assert.deepEqual(await loadSessionMessages('chat'), chat(23).messages);
+    useMemoryOpfs(desktop);
+    await pullSync(SYNC_CONFIG);
+    assert.deepEqual(await loadSessionMessages('chat'), chat(23).messages);
+  } finally { restore(); }
+});
+
+test('a newer deletion wins over an older offline edit, and a later edit wins over a deletion', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) await t.test(sync.providerPreset, async () => {
+    const restore = installBackend(new MemoryBackend());
+    const path = 'files/report.txt';
+    const chat = (content) => [{ id: 'chat', title: content, messages: [{ id: 'a', content }] }];
+    const save = async (content) => {
+      await writePathText(path, content);
+      await saveSessions(chat(content));
+    };
+    const remove = async () => {
+      await deletePath(path, { internal: true });
+      await deleteSession([], 'chat');
+      await __syncInternals.rememberDeletedPaths([path, 'sessions/chat.json'], sync);
+    };
+    const start = MemoryFileHandle.nextTimestamp;
+    try {
+      const desktop = useMemoryOpfs();
+      await save('base');
+      await syncNow(sync);
+      const phone = useMemoryOpfs();
+      await pullSync(sync);
+      await save('stale');
+      useMemoryOpfs(desktop);
+      await remove();
+      await syncNow(sync);
+      useMemoryOpfs(phone);
+      await syncNow(sync);
+      assert.ok(await pathMissing(path));
+      assert.deepEqual(await loadSessionMetadata(), []);
+      await save('recreated');
+      await syncNow(sync);
+      useMemoryOpfs(desktop);
+      await pullSync(sync);
+      await remove();
+      await syncNow(sync);
+      useMemoryOpfs(phone);
+      MemoryFileHandle.nextTimestamp = Date.now() + 5000;
+      await save('latest');
+      await syncNow(sync);
+      useMemoryOpfs();
+      await pullSync(sync);
+      assert.equal(await readPathText(path), 'latest');
+      assert.equal((await loadSessionMetadata())[0]?.title, 'latest');
+      assert.deepEqual(await loadSessionMessages('chat'), chat('latest')[0].messages);
+    } finally { MemoryFileHandle.nextTimestamp = start; restore(); }
+  });
+});
+
+test('file conflicts keep complete versions by edit time even when the older device syncs last', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) {
+    for (const action of [syncNow, pushSync, pullSync]) await t.test(`${sync.providerPreset} ${action.name}`, async () => {
+      const store = new MemoryBackend();
+      const restore = installBackend(store);
+      const write = async (key, side) => {
+        await writePathText(`files/${key}.json`, JSON.stringify({ [side]: [side, 1] }));
+        await writePathText(`files/${key}.yaml`, `${side}: ${side}\n`);
+        await writePathText(`files/${key}.md`, `# ${side}\n${side}`);
+        await writePathBytes(`files/${key}.bin`, new Uint8Array([0, side.charCodeAt(0), 255]));
+      };
+      const check = async () => {
+        for (const key of ['phone', 'desktop']) {
+          assert.deepEqual(JSON.parse(await readPathText(`files/${key}.json`)), { [key]: [key, 1] });
+          assert.deepEqual(yaml.load(await readPathText(`files/${key}.yaml`)), { [key]: key });
+          assert.equal(await readPathText(`files/${key}.md`), `# ${key}\n${key}`);
+          assert.deepEqual([...await readPathBytes(`files/${key}.bin`)], [0, key.charCodeAt(0), 255]);
+        }
+        assert.equal((await loadFiles('files/Sync Conflicts')).length, 0);
+      };
+      try {
+        const phone = useMemoryOpfs();
+        await write('phone', 'base');
+        await write('desktop', 'base');
+        await syncNow(sync);
+        const desktop = useMemoryOpfs();
+        await pullSync(sync);
+        await write('phone', 'desktop');
+        useMemoryOpfs(phone);
+        await write('desktop', 'phone');
+        await write('phone', 'phone');
+        useMemoryOpfs(desktop);
+        await write('desktop', 'desktop');
+        await syncNow(sync);
+        useMemoryOpfs(phone);
+        store.resetRequests();
+        await action(sync);
+        await check();
+        if (action === pullSync) {
+          assert.equal(store.count('putJson') + store.count('putBytes'), 0);
+          await syncNow(sync);
+        }
+        useMemoryOpfs();
+        await pullSync(sync);
+        await check();
+        store.resetRequests();
+        await syncNow(sync);
+        assert.equal(store.countPayloadPuts(), 0);
+      } finally { restore(); }
+    });
+  }
+});
+
+test('each session independently keeps its newer metadata, messages and archive chunks', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) await t.test(sync.providerPreset, async () => {
+    const restore = installBackend(new MemoryBackend());
+    const chat = (id, updatedAtMs, title, prefix = 'base') => ({
+      id, updatedAtMs, title,
+      messages: [...Array.from({ length: 201 }, (_, i) => ({ id: `${id}-${i}`, content: `${prefix} ${i}` })),
+        { id: `${id}-${title}`, content: title }],
+    });
+    const expected = [chat('left', 400, 'desktop'), chat('right', 300, 'phone'),
+      chat('only-phone', 240, 'phone'), chat('only-desktop', 230, 'desktop')];
+    const check = async () => {
+      const index = await loadSessionMetadata();
+      assert.equal(index.length, expected.length);
+      for (const { id, title, updatedAtMs, messages } of expected) {
+        assert.deepEqual(index.find((s) => s.id === id), { id, title, updatedAtMs });
+        assert.deepEqual(await loadSessionMessages(id), messages);
+      }
+    };
+    try {
+      const phone = useMemoryOpfs();
+      await saveSessions([chat('left', 100, 'base'), chat('right', 100, 'base')]);
+      await syncNow(sync);
+      const desktop = useMemoryOpfs();
+      await pullSync(sync);
+      await saveSessions([expected[0], chat('right', 200, 'old-desktop', 'losing'), expected[3]]);
+      await syncNow(sync);
+      useMemoryOpfs(phone);
+      await saveSessions([chat('left', 150, 'old-phone', 'losing'), expected[1], expected[2]]);
+      await syncNow(sync);
+      await check();
+      useMemoryOpfs(desktop);
+      await syncNow(sync);
+      await check();
+      useMemoryOpfs();
+      await pullSync(sync);
+      await check();
+    } finally { restore(); }
+  });
+});
+
+test('concurrent OSS snapshots keep each conversation with its own winning body and sealed history', async () => {
+  const store = new MemoryBackend();
+  const restore = installBackend(store);
+  const prefix = `${objectKey(OSS_SYNC_CONFIG, 'manifests')}/`;
+  const chat = (title, updatedAtMs, sequence) => ({
+    id: 'same', updatedAtMs, title,
+    remoteRun: { id: 'run', replyId: 'r', sequence, status: 'running' },
+    messages: [...Array.from({ length: 207 }, (_, i) => ({ id: `m${i}`, content: `${title} ${i}` })),
+      { id: 'r', role: 'assistant', content: title, remoteEventSequence: sequence }],
+  });
+  const latest = chat('complete', 100, 53);
+  const unchangedIndex = { id: 'other', title: 'Other', messages: [{ id: 'm', content: 'old' }] };
+  const bodyEdit = { ...unchangedIndex, messages: [{ id: 'm', content: 'newer' }] };
+  try {
+    const first = useMemoryOpfs();
+    await saveSessions([chat('base', 50, 20), unchangedIndex]);
+    await syncNow(OSS_SYNC_CONFIG);
+    const commonKey = [...store.objects.keys()].find((key) => key.startsWith(prefix));
+    const commonHead = store.json(commonKey);
+    const second = useMemoryOpfs();
+    await pullSync(OSS_SYNC_CONFIG);
+    useMemoryOpfs(first);
+    await saveSessions([latest, bodyEdit, { id: 'first', messages: [] }]);
+    await syncNow(OSS_SYNC_CONFIG);
+    const firstKey = [...store.objects.keys()].find((key) => key.startsWith(prefix) && key !== commonKey);
+    const firstHead = store.json(firstKey);
+    // Hide the other writer's shard so the second upload is truly concurrent.
+    store.objects.delete(firstKey);
+    store.setJson(commonKey, commonHead);
+    useMemoryOpfs(second);
+    await saveSessions([chat('stale', 200, 41), unchangedIndex, { id: 'second', messages: [] }]);
+    await syncNow(OSS_SYNC_CONFIG);
+    store.setJson(firstKey, firstHead);
+    useMemoryOpfs();
+    await syncNow(OSS_SYNC_CONFIG);
+    const index = await loadSessionMetadata();
+    assert.equal(index.length, 4);
+    assert.deepEqual(await loadSessionMessages('other'), bodyEdit.messages);
+    assert.equal(index.find((row) => row.id === 'same').title, 'complete');
+    const messages = await loadSessionMessages('same');
+    assert.equal(messages.at(-1).content, 'complete');
+    assert.deepEqual(messages, latest.messages);
+    useMemoryOpfs();
+    await pullSync(OSS_SYNC_CONFIG);
+    assert.deepEqual(await loadSessionMessages('same'), latest.messages);
+  } finally { restore(); }
+});
+
+test('concurrent raw edits use the newer remote file without creating a backup', async () => {
   useMemoryOpfs();
   const backend = new MemoryBackend();
   const restoreBackend = installBackend(backend);
@@ -2015,14 +2497,11 @@ test('concurrent raw edits preserve both versions without overwriting the remote
     backend.setJson(manifestKey, advanced);
 
     const result = await syncNow(SYNC_CONFIG);
-    assert.equal(result.pulled.conflicts, 1);
-    assert.deepEqual(result.pulled.conflictReasons, { localCopyPreserved: 1 });
+    assert.equal(result.pulled.conflicts, 0);
     assert.equal(await readPathText(path), 'remote edit');
     assert.equal(backend.json(manifestKey).files[path].hash, remoteEntry.hash);
-    const conflictPath = Object.keys(backend.json(manifestKey).files)
-      .find((candidate) => candidate.startsWith('files/Sync Conflicts/'));
-    assert.ok(conflictPath);
-    assert.equal(await readPathText(conflictPath), 'local edit');
+    assert.equal(Object.keys(backend.json(manifestKey).files).length, 1);
+    assert.equal((await loadFiles('files/Sync Conflicts')).length, 0);
   } finally {
     restoreBackend();
   }
@@ -2147,7 +2626,7 @@ test('direct push never recursively deletes a file replaced by a populated direc
   }
 });
 
-test('structured identity-array deletion converges through the cached three-way base', async () => {
+test('an unchanged replica takes the latest complete JSON including array deletions', async () => {
   const backend = new MemoryBackend();
   const restoreBackend = installBackend(backend);
   try {
@@ -2171,7 +2650,7 @@ test('structured identity-array deletion converges through the cached three-way 
   }
 });
 
-test('devices that append across the session archive boundary keep both appends', async (t) => {
+test('competing appends across an archive boundary keep only the newer history', async (t) => {
   const path = 'sessions/boundary.json';
   const prefix = Array.from({ length: 198 }, (_, i) => ({ id: `base-${i}`, role: 'user', content: `${i}` }));
   const bareAppend = { id: 'bare', role: 'user', content: 'bare append' };
@@ -2181,7 +2660,7 @@ test('devices that append across the session archive boundary keep both appends'
 
   for (const [name, finish, remoteArchives, bare] of [
     ['sync now with a remote archive', syncNow, true, [...prefix, bareAppend]],
-    ['direct push verifies a local archive against the unedited base', pushSync, false,
+    ['direct push with a newer local archive', pushSync, false,
       [{ ...prefix[0], content: 'edited on the bare device' }, ...prefix.slice(1), bareAppend]],
   ]) {
     await t.test(name, async () => {
@@ -2203,7 +2682,7 @@ test('devices that append across the session archive boundary keep both appends'
         await save(remoteArchives ? bare : archived);
         assert.equal(Array.isArray(JSON.parse(await readPathText(path))), remoteArchives);
         await finish(SYNC_CONFIG);
-        const expected = [...bare, ...archived.slice(prefix.length)];
+        const expected = remoteArchives ? bare : archived;
         assert.deepEqual(await loadSessionMessages('boundary'), expected);
 
         useMemoryOpfs();
@@ -2216,7 +2695,7 @@ test('devices that append across the session archive boundary keep both appends'
   }
 });
 
-test('a mixed session archive conflict with no matching prefix leaves both bodies intact', async () => {
+test('a mixed archive conflict needs no common prefix to select a newer local body', async () => {
   const store = new MemoryBackend();
   const restoreBackend = installBackend(store);
   const manifestKey = objectKey(SYNC_CONFIG, CURRENT_MANIFEST_FILE);
@@ -2239,9 +2718,12 @@ test('a mixed session archive conflict with no matching prefix leaves both bodie
     useMemoryOpfs(second);
     const local = [...prefix, { id: 'local', content: 'local append' }];
     await save(local);
-    await assert.rejects(syncNow(SYNC_CONFIG), /no matching archive prefix/i);
+    await syncNow(SYNC_CONFIG);
     assert.deepEqual(await loadSessionMessages('boundary'), local);
-    assert.deepEqual(store.json(manifestKey).files[path], remoteBody);
+    assert.notEqual(store.json(manifestKey).files[path].hash, remoteBody.hash);
+    useMemoryOpfs(first);
+    await pullSync(SYNC_CONFIG);
+    assert.deepEqual(await loadSessionMessages('boundary'), local);
   } finally {
     restoreBackend();
   }
@@ -2714,7 +3196,7 @@ test('causal shard history survives physical cleanup and dominates a delayed old
   }
 });
 
-test('concurrent OSS structured edits merge against their common base and consolidate once', async () => {
+test('concurrent OSS structured edits skip a missing legacy base and consolidate once', async () => {
   const backend = new MemoryBackend();
   const restoreBackend = installBackend(backend);
   const shardPrefix = `${objectKey(OSS_SYNC_CONFIG, 'manifests')}/`;
@@ -2744,7 +3226,7 @@ test('concurrent OSS structured edits merge against their common base and consol
     const baseHash = await sha256Text(baseContent);
     const baseSize = new TextEncoder().encode(baseContent).byteLength;
     const baseYjsKey = objectKey(OSS_SYNC_CONFIG, __syncInternals.yjsPath(path, baseHash));
-    backend.objects.set(baseYjsKey, createStructuredUpdate(base));
+    // The previous object has expired. Neither candidate needs its bytes.
     const entryA = { ...(await makeEntry(fromA, 'device-a')), baseYjsKey, baseHash, baseSize };
     const entryB = { ...(await makeEntry(fromB, 'device-b')), baseYjsKey, baseHash, baseSize };
     backend.setJson(`${shardPrefix}device-a.json`, causalManifest('device-a', 1, {}, { [path]: entryA }));
@@ -2752,8 +3234,10 @@ test('concurrent OSS structured edits merge against their common base and consol
 
     const consolidatingDevice = useMemoryOpfs();
     const pulled = await pullSync(OSS_SYNC_CONFIG);
-    assert.deepEqual(JSON.parse(await readPathText(path)), { left: 1, right: 2, keep: true });
-    assert.equal(pulled.merged, 1);
+    assert.deepEqual(JSON.parse(await readPathText(path)), fromB);
+    assert.equal(pulled.merged, 0);
+    assert.equal(backend.count('getBytes', entryA.yjsKey), 0);
+    assert.equal(backend.count('getBytes', baseYjsKey), 0);
 
     backend.resetRequests();
     const consolidated = await syncNow(OSS_SYNC_CONFIG);
@@ -2772,7 +3256,7 @@ test('concurrent OSS structured edits merge against their common base and consol
 
     useMemoryOpfs();
     const finalPull = await pullSync(OSS_SYNC_CONFIG);
-    assert.deepEqual(JSON.parse(await readPathText(path)), { left: 1, right: 2, keep: true });
+    assert.deepEqual(JSON.parse(await readPathText(path)), fromB);
     assert.equal(finalPull.downloaded, 1);
     assert.equal(finalPull.merged, 0);
 
@@ -2787,7 +3271,7 @@ test('concurrent OSS structured edits merge against their common base and consol
   }
 });
 
-test('mixed session archive formats also merge across concurrent OSS heads', async () => {
+test('concurrent OSS session heads select a whole history without requiring old archive chunks', async () => {
   const store = new MemoryBackend();
   const restoreBackend = installBackend(store);
   const shardPrefix = `${objectKey(OSS_SYNC_CONFIG, 'manifests')}/`;
@@ -2810,21 +3294,21 @@ test('mixed session archive formats also merge across concurrent OSS heads', asy
     const { yjsKey: baseYjsKey, hash: baseHash, size: baseSize } = await head(base, 'base');
     const baseRef = { baseYjsKey, baseHash, baseSize };
     store.setJson(`${shardPrefix}device-a.json`, causalManifest('device-a', 1, {}, {
-      [path]: { ...await head(bare, 'device-a'), ...baseRef },
+      [path]: { ...await head(bare, 'device-a'), ...baseRef, updatedAt: '2026-02-01T00:00:00.000Z' },
     }));
     store.setJson(`${shardPrefix}device-b.json`, causalManifest('device-b', 1, {}, {
       [path]: { ...await head(envelope, 'device-b'), ...baseRef },
     }));
     useMemoryOpfs();
     const result = await pullSync(OSS_SYNC_CONFIG);
-    assert.equal(result.merged, 1);
-    assert.deepEqual(await loadSessionMessages('boundary'), [...bare, ...archived.slice(base.length)]);
+    assert.equal(result.merged, 0);
+    assert.deepEqual(await loadSessionMessages('boundary'), bare);
   } finally {
     restoreBackend();
   }
 });
 
-test('structured heads with different bases keep independent edits without resurrecting a deletion', async () => {
+test('structured heads with equal edit times use revision as a tie breaker', async () => {
   const backend = new MemoryBackend();
   const restoreBackend = installBackend(backend);
   const shardPrefix = `${objectKey(OSS_SYNC_CONFIG, 'manifests')}/`;
@@ -2891,7 +3375,7 @@ test('structured heads with different bases keep independent edits without resur
 
     useMemoryOpfs();
     await pullSync(OSS_SYNC_CONFIG);
-    assert.deepEqual(JSON.parse(await readPathText(path)), { a: 2, b: 3 });
+    assert.deepEqual(JSON.parse(await readPathText(path)), { a: 2, b: 0 });
   } finally {
     restoreBackend();
   }
@@ -3113,7 +3597,7 @@ test('a tombstone-only legacy OSS manifest is consolidated into a causal shard',
   }
 });
 
-test('a compressed session replaces the plain head, merges offline edits, and propagates deletion', async (t) => {
+test('a compressed session accepts a newer offline version and propagates deletion', async (t) => {
   for (const [name, finish] of [['sync', syncNow], ['push', pushSync]]) {
     await t.test(name, async () => {
       const store = new MemoryBackend();
@@ -3184,7 +3668,7 @@ test('a compressed session replaces the plain head, merges offline edits, and pr
   }
 });
 
-test('concurrent OSS heads merge compressed and plain sessions against their decoded base', async () => {
+test('concurrent OSS heads select one compressed or plain version without mixing replies', async () => {
   const store = new MemoryBackend();
   const restore = installBackend(store);
   const prefix = `${objectKey(OSS_SYNC_CONFIG, 'manifests')}/`;
@@ -3210,7 +3694,7 @@ test('concurrent OSS heads merge compressed and plain sessions against their dec
     useMemoryOpfs();
     await pullSync(OSS_SYNC_CONFIG);
     assert.ok(JSON.parse(await readPathText(path)).gzip);
-    assert.deepEqual(await loadSessionMessages('old'), [...edit, append]);
+    assert.deepEqual(await loadSessionMessages('old'), [...base, append]);
   } finally {
     restore();
   }
@@ -3365,7 +3849,7 @@ test('archive refuses to evict on failed commit or missing remote payload and pr
   } finally { restore(); }
 });
 
-test('cloud reads see another device immediately and simultaneous edits still use the original remote base', async () => {
+test('cloud reads see another device immediately and simultaneous edits keep only its newer version', async () => {
   const store = new MemoryBackend();
   const restore = installBackend(store);
   const id = 'shared';
@@ -3395,8 +3879,7 @@ test('cloud reads see another device immediately and simultaneous edits still us
     useMemoryOpfs(first);
     await syncNow(CLOUD_CONFIG);
     assert.ok(await pathMissing(path));
-    assert.deepEqual((await loadSessionMessages(id)).map((item) => item.content).sort(),
-      ['edited', local.content, remote.content]);
+    assert.deepEqual(await loadSessionMessages(id), [...edited, remote]);
   } finally { restore(); }
 });
 
@@ -3417,10 +3900,13 @@ test('offline checkpoint of a compressed cloud session survives restart and sync
     const baseline = immutableSessionData([{ ...record, messages: view }]);
     const edit = immutableSessionData([{ ...record, messages: [...view, { id: 'second', content: 'draft' }] }]);
     await writeSessionRecoveryJournal({ baseline, sessions: edit });
+    await writePathText(path, '', { internal: true });
+    assert.deepEqual(await loadSessionMessages(id), view);
     const getBytes = store.getBytes;
     store.getBytes = () => { throw new Error('offline'); };
     const recovered = await cloudRecoveryBodies(await readSessionRecoveryJournal());
     assert.deepEqual(recovered.get(id), view);
+    assert.deepEqual((await loadStartupSessions()).sessions, edit);
     await saveSessions(edit, [{ ...record, messages: recovered.get(id) }]);
     assert.ok(JSON.parse(await readPathText(path)).gzip);
     const next = { ...CLOUD_CONFIG, prefix: 'new-directory' };
@@ -3537,6 +4023,91 @@ test('a failed identity read never replaces a custom file with the default templ
   assert.equal(await readPathText(path), 'Custom instructions');
 });
 
+test('sync keeps sandbox replies and their event cursors together despite clock skew', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) await t.test(sync.providerPreset, async () => {
+    const restore = installBackend(new MemoryBackend());
+    const chat = (seq, updatedAtMs) => ({
+      id: 'chat', updatedAtMs,
+      remoteRun: { id: 'run', replyId: 'reply', sequence: seq, status: seq === 23 ? 'idle' : 'running' },
+      messages: [{
+        id: 'reply', role: 'assistant', remoteEventSequence: seq, content: `step ${seq}`,
+        ...(seq === 21 ? { reaction: 'like', toolCalls: [{ id: 'stale', status: 'running' }] } : {}),
+      }],
+    });
+    try {
+      const phone = useMemoryOpfs();
+      await saveSessions([chat(20, 100)]);
+      await syncNow(sync);
+      const desktop = useMemoryOpfs();
+      await pullSync(sync);
+      const latest = chat(23, 200);
+      await saveSessions([latest]);
+      await syncNow(sync);
+      useMemoryOpfs(phone);
+      await saveSessions([chat(21, 300)]);
+      await syncNow(sync);
+      const assertLatest = async () => {
+        assert.deepEqual(await loadSessionMessages('chat'), latest.messages);
+        assert.deepEqual((await loadSessionMetadata())[0].remoteRun, latest.remoteRun);
+      };
+      await assertLatest();
+      useMemoryOpfs(desktop);
+      await pullSync(sync);
+      await assertLatest();
+    } finally { restore(); }
+  });
+});
+
+test('startup selects the second device’s newer continuation over a backgrounded sandbox checkpoint', async (t) => {
+  for (const sync of [SYNC_CONFIG, OSS_SYNC_CONFIG]) await t.test(sync.providerPreset, async () => {
+    const restore = installBackend(new MemoryBackend());
+    const history = Array.from({ length: 205 }, (_, i) => ({ id: `m${i}`, content: `history ${i}` }));
+    const previous = { id: 'previous', role: 'assistant', content: 'done', remoteEventSequence: 10 };
+    const reply = (seq) => ({ id: 'current', role: 'assistant', content: `step ${seq}`, remoteEventSequence: seq });
+    const chat = (seq) => ({
+      id: 'chat', updatedAtMs: seq, remoteRun: { id: 'run', replyId: 'current', sequence: seq },
+      messages: [...history, previous, { id: 'request', role: 'user', content: 'continue' }, reply(seq)],
+    });
+    try {
+      const phone = useMemoryOpfs();
+      await saveSessions([chat(20)]);
+      await syncNow(sync);
+      const draft = chat(21);
+      draft.messages.at(-1).reaction = 'like';
+      await writeSessionRecoveryJournal({ baseline: [chat(20)], sessions: [draft] });
+      const desktop = useMemoryOpfs();
+      await pullSync(sync);
+      const next = chat(23);
+      next.messages.push({ id: 'next', role: 'user', content: 'one more' });
+      await saveSessions([next]);
+      await syncNow(sync);
+
+      useMemoryOpfs(phone);
+      // The app opens its journal before automatic sync can start. It must
+      // also cope with a crash after saving the draft but before clearing it.
+      const reopened = await loadStartupSessions();
+      assert.deepEqual(reopened.sessions, [draft]);
+      await saveSessions(reopened.sessions, reopened.baseline);
+      await pullSync(sync);
+      const expected = next.messages;
+      for (let i = 0; i < 2; i++) {
+        const { baseline, sessions, hasJournal } = await loadStartupSessions();
+        assert.equal(hasJournal, true);
+        assert.equal(baseline[0].messages, undefined);
+        assert.deepEqual(sessions, baseline);
+        assert.equal(sessions[0].remoteRun.sequence, 23);
+        assert.deepEqual(await loadSessionMessages('chat'), expected);
+      }
+      const recovered = await loadStartupSessions();
+      await saveSessions(recovered.sessions, recovered.baseline);
+      await syncNow(sync);
+      useMemoryOpfs(desktop);
+      await pullSync(sync);
+      assert.deepEqual(await loadSessionMessages('chat'), expected);
+    } finally { restore(); }
+  });
+});
+
 test('startup preserves the journal across a failed cloud read and reconciles on retry', async () => {
   const store = new MemoryBackend();
   const restore = installBackend(store);
@@ -3561,10 +4132,21 @@ test('startup preserves the journal across a failed cloud read and reconciles on
     await syncNow(CLOUD_CONFIG);
     useMemoryOpfs(second);
     await pullSync(CLOUD_CONFIG);
-    const journal = await readPathText('.sync/session-recovery.json');
     const read = store.getBytes.bind(store);
     const denied = Object.assign(new Error('secret URL'), { $metadata: { httpStatusCode: 403 } });
     store.getBytes = () => { throw denied; };
+    // A stale draft must not block opening the application while offline.
+    const stale = await loadStartupSessions();
+    assert.equal(stale.sessions[0].updatedAtMs, 30);
+    assert.equal(stale.sessions[0].messages, undefined);
+    assert.deepEqual(stale.sessions, stale.baseline);
+    // A genuinely newer local edit still needs to be preserved across an
+    // unavailable cloud read and must win once the read succeeds.
+    await writeSessionRecoveryJournal({
+      baseline,
+      sessions: [{ ...original, updatedAtMs: 40, messages: [...messages, { id: 'draft' }] }],
+    });
+    const journal = await readPathText('.sync/session-recovery.json');
     const before = MemoryFileHandle.nextTimestamp;
     await assert.rejects(loadStartupSessions(), ({ failure }) => {
       assert.deepEqual(failure.titles, [original.title]);
@@ -3584,7 +4166,7 @@ test('startup preserves the journal across a failed cloud read and reconciles on
     const recovered = await loadStartupSessions();
     assert.equal(calls, 2);
     assert.deepEqual(recovered.baseline[0].messages.map(m => m.id), ['initial', 'remote']);
-    assert.deepEqual(recovered.sessions[0].messages.map(m => m.id).sort(), ['draft', 'initial', 'remote']);
+    assert.deepEqual(recovered.sessions[0].messages.map(m => m.id), ['initial', 'draft']);
     assert.equal(await readPathText('.sync/session-recovery.json'), journal);
   } finally { restore(); }
 });
@@ -3658,7 +4240,7 @@ test('startup skips stale cloud reads for a checkpoint with only metadata edits'
     const baseline = immutableSessionData([{ ...record, messages }]);
     await writeSessionRecoveryJournal({
       baseline,
-      sessions: [{ ...record, folderId: 'work', messages: [{ content: 'hello', id: 'one' }] }],
+      sessions: [{ ...record, updatedAtMs: 30, folderId: 'work', messages: [{ content: 'hello', id: 'one' }] }],
     });
     useMemoryOpfs(first);
     const latest = [...messages, { id: 'two', content: 'remote update' }];
@@ -3711,18 +4293,19 @@ test('first pull distinguishes old generated identities from local instructions 
     useMemoryOpfs(second);
     await writePathText(path, template, { internal: true });
     const edited = await syncNow(sync);
-    assert.equal(edited.pulled.conflicts, 1, 'a tracked reset is an edit');
-    assert.equal(await readPathText(path), 'New cloud instructions');
+    assert.equal(edited.pulled.conflicts, 0);
+    assert.equal(await readPathText(path), template, 'a tracked reset is an edit');
 
     useMemoryOpfs();
     await config.init();
     await config.set('agentsList', agents);
     const local = `${template}My own rule\n`;
     await writePathText(path, local, { internal: true });
-    assert.equal((await syncNow(sync)).pulled.conflicts, 1);
-    const backups = await loadFiles('files/Sync Conflicts');
-    const contents = await Promise.all(backups.map(({ name }) => readPathText(`files/Sync Conflicts/${name}`)));
-    assert.deepEqual(contents.sort(), [template, local].sort());
+    assert.equal((await syncNow(sync)).pulled.conflicts, 0);
+    assert.equal((await loadFiles('files/Sync Conflicts')).length, 0);
+    useMemoryOpfs(first);
+    await pullSync(sync);
+    assert.equal(await readPathText(path), local);
   } finally { restore(); }
 });
 

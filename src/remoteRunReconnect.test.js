@@ -121,6 +121,71 @@ test('attachRemoteRunStream reattaches from the last applied cursor after a conn
   assert.ok(Number.isFinite(notices[0].sinceMs));
 });
 
+test('reattaching after another device continued the same run discards replay for the old reply', async () => {
+  const seen = [];
+  const subscribe = scriptedSubscribe([
+    { events: [{ remoteSequence: 4 }], status: { id: 'run', replyId: 'old', status: 'running' }, drop: true },
+    { events: [{ remoteSequence: 5 }, { remoteSequence: 6 }], status: { id: 'run', replyId: 'next', status: 'idle' } },
+  ]);
+  const outcome = await attachRemoteRunStream({
+    url: 'https://nas.example', runId: 'run', replyId: 'old', cursor: 3, subscribe,
+    onEvents: (events) => seen.push(...events.map((event) => event.remoteSequence)),
+    onStatus: (status) => seen.push(status.replyId),
+    ...fastLoop,
+  });
+  assert.deepEqual(seen, [4, 'old']);
+  assert.equal(subscribe.calls[1].after, 4);
+  assert.equal(outcome.superseded, true);
+});
+
+test('a disconnect before the initial status retries unconfirmed replay from the same cursor', async () => {
+  const seen = [];
+  const subscribe = scriptedSubscribe([
+    { events: [{ remoteSequence: 5 }], drop: true },
+    { events: [{ remoteSequence: 5 }], status: { id: 'run', replyId: 'same', status: 'idle' } },
+  ]);
+  await attachRemoteRunStream({
+    url: 'https://nas.example', runId: 'run', replyId: 'same', cursor: 4, subscribe,
+    onEvents: (events) => seen.push(...events.map((event) => event.remoteSequence)),
+    ...fastLoop,
+  });
+  assert.deepEqual(subscribe.calls.map((attempt) => attempt.after), [4, 4]);
+  assert.deepEqual(seen, [5]);
+});
+
+test('closing a stream during the handshake neither commits replay nor leaks an unhandled rejection', async () => {
+  const cursors = [];
+  const seen = [];
+  const subscribe = (_, spec) => {
+    cursors.push(spec.after);
+    spec.onEvents([{ remoteSequence: 4 }]);
+    if (cursors.length === 1) {
+      const error = connectionLost();
+      spec.onError(error);
+      return { ready: Promise.reject(error), unsubscribe() {} };
+    }
+    spec.onStatus({ id: 'run', replyId: 'r', status: 'idle' });
+    return { ready: Promise.resolve(), unsubscribe() {} };
+  };
+  await attachRemoteRunStream({
+    url: 'https://nas.example', runId: 'run', replyId: 'r', cursor: 3, subscribe,
+    onEvents: (events) => seen.push(...events), ...fastLoop,
+  });
+  assert.deepEqual(cursors, [3, 3]);
+  assert.deepEqual(seen, [{ remoteSequence: 4 }]);
+});
+
+test('aborting a live remote stream releases it even without another server event', async () => {
+  const controller = new AbortController();
+  const subscribe = scriptedSubscribe([{ status: { id: 'run', replyId: 'r', status: 'running' } }]);
+  const pending = attachRemoteRunStream({
+    url: 'https://nas.example', runId: 'run', replyId: 'r', subscribe, signal: controller.signal,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+});
+
 test('attachRemoteRunStream rethrows definitive server replies without retrying', async () => {
   const notices = [];
   const subscribe = scriptedSubscribe([

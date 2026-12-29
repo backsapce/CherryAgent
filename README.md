@@ -359,6 +359,14 @@ cherry-agent/
   workspace/
 ```
 
+**Multi-device sync** keeps the latest version of each session and file.
+When two devices edit the same conversation, the newer history replaces the
+older one. For the same sandbox run, the server event sequence identifies
+which device has received more of the reply. Otherwise the app uses session
+edit times and file modification times. Keep device clocks in sync. Edits
+unique to the older version are lost. Separate conversations and files are
+preserved. Existing conflict backups remain available.
+
 **Settings → Sync → Advanced settings → Archive sessions in the cloud** is optional.
 It uses your configured sync destination. After a successful sync, the browser
 keeps the most recent 15 days of sessions by creation time by default. Set the

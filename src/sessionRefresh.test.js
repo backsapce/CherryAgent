@@ -77,7 +77,7 @@ test('evicting a hydrated body is not an edit or an explicit empty conversation'
     sessions: [], needsPersist: false,
   });
   const remote = session('draft', 200, 'remote edit');
-  const local = { ...evicted, title: 'local rename' };
+  const local = { ...evicted, title: 'local rename', manualTitleAtMs: 300 };
   const result = reconcileStoredSessions([remote], [local], [hydrated]);
   assert.equal(result.sessions[0].title, 'local rename');
   assert.equal(result.sessions[0].messages, remote.messages);
@@ -161,7 +161,7 @@ test('matching local and remote unsaved content does not schedule a redundant sa
   assert.equal(result.needsPersist, false);
 });
 
-test('a local metadata edit retains a remotely appended message', () => {
+test('a newer remote session replaces an older local edit including its title', () => {
   const persisted = session('shared', 100, 'base');
   const local = snapshotSessions([persisted])[0];
   local.title = 'locally renamed';
@@ -172,19 +172,21 @@ test('a local metadata edit retains a remotely appended message', () => {
 
   const result = reconcileStoredSessions([remote], [local], [persisted]);
   const merged = result.sessions[0];
-  assert.equal(merged.title, 'locally renamed');
+  assert.equal(merged.title, remote.title);
   assert.deepEqual(
     merged.messages.map(({ content }) => content),
     ['base', 'remote reply']
   );
-  assert.equal(result.needsPersist, true);
+  assert.equal(result.needsPersist, false);
 });
 
-test('concurrent local and remote message appends are both retained deterministically', () => {
+test('concurrent appends keep only the latest whole session in either direction', () => {
   const persisted = session('shared', 100, 'base');
   const local = snapshotSessions([persisted])[0];
+  local.updatedAtMs = 300;
   local.messages.push({ id: 'zz-local', role: 'user', content: 'local append' });
   const remote = snapshotSessions([persisted])[0];
+  remote.updatedAtMs = 200;
   remote.messages.push({ id: 'aa-remote', role: 'assistant', content: 'remote append' });
 
   const localView = reconcileStoredSessions([remote], [local], [persisted]).sessions[0];
@@ -192,8 +194,15 @@ test('concurrent local and remote message appends are both retained deterministi
   assert.deepEqual(localView.messages, remoteView.messages);
   assert.deepEqual(
     localView.messages.map(({ content }) => content),
-    ['base', 'remote append', 'local append']
+    ['base', 'local append']
   );
+});
+
+test('a prepended message on a complete session cannot be spliced into a newer version', () => {
+  const base = session('shared', 100, 'base');
+  const early = { ...base, updatedAtMs: 200, messages: [{ id: 'start' }, ...base.messages] };
+  const latest = { ...base, updatedAtMs: 300, messages: [...base.messages, { id: 'end' }] };
+  assert.deepEqual(reconcileStoredSessions([early], [latest], [base]).sessions, [latest]);
 });
 
 test('remote reply checkpoints merge atomically by durable event sequence', () => {
@@ -269,6 +278,23 @@ test('remote reply checkpoints merge atomically by durable event sequence', () =
   }
 });
 
+test('a frozen reply and its cursor stay together without fields from the losing version', () => {
+  const view = (seq, extra = {}) => immutableSessionData([{
+    id: 'chat', updatedAtMs: 100 - seq,
+    messages: [{ id: 'past', remoteEventSequence: 4, content: 'past' },
+      { id: 'r', role: 'assistant', content: `step ${seq}`, remoteEventSequence: seq, ...extra }],
+  }]);
+  const baseline = view(20);
+  const old = view(21, { reaction: 'like', thinking: 'old' });
+  const latest = view(23);
+  for (const [saved, current] of [[latest, old], [old, latest]]) {
+    const result = reconcileStoredSessions(saved, current, baseline);
+    assert.deepEqual(result.sessions, latest);
+    assert.equal(result.sessions[0].messages, latest[0].messages);
+    assert.equal(old[0].messages[1].thinking, 'old');
+  }
+});
+
 test('concurrent scalar metadata conflicts converge independently of device perspective', () => {
   const persisted = session('shared', 100, 'base');
   const local = { ...snapshotSessions([persisted])[0], title: 'Alpha' };
@@ -280,7 +306,7 @@ test('concurrent scalar metadata conflicts converge independently of device pers
   assert.equal(left.title, 'Zulu');
 });
 
-test('three-way session merge preserves __proto__ as data without prototype injection', () => {
+test('choosing a session preserves __proto__ as data without prototype injection', () => {
   const persisted = session('shared', 100, 'base');
   persisted.metadata = JSON.parse('{"__proto__":{"value":"base"}}');
   const local = snapshotSessions([persisted])[0];
@@ -362,13 +388,14 @@ test('creation sorting recovers legacy timestamps from session ids, ignoring lat
   assert.deepEqual(sortSessions([], 'createdAt'), []);
 });
 
-test('a manual rename survives a concurrent auto title and retains the newer messages', () => {
+test('a newer manual rename wins without changing the sidebar activity time', () => {
   const base = session('chat', 100);
-  const local = { id: 'chat', title: 'My title', manualTitleAtMs: 150, updatedAtMs: 100 };
+  const local = { id: 'chat', title: 'My title', manualTitleAtMs: 250, updatedAtMs: 100 };
   const remote = { ...session('chat', 200, 'reply'), title: 'AI title', autoTitleGeneratedAtMs: 200 };
   const { sessions: [merged] } = reconcileStoredSessions([remote], [local], [base]);
   assert.equal(merged.title, 'My title');
-  assert.equal(merged.manualTitleAtMs, 150);
+  assert.equal(merged.manualTitleAtMs, 250);
+  assert.equal(merged.updatedAtMs, 100);
   assert.equal(merged.autoTitleGeneratedAtMs, undefined);
   assert.deepEqual(merged.messages, remote.messages);
 });

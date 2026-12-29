@@ -21,7 +21,6 @@ import {
   subscribeSyncStatus,
   suspendAutoSync,
   syncNow,
-  syncResultChangedLocal,
   testSyncConnection,
   waitForSyncIdle,
 } from '../../sync/syncManager';
@@ -1147,14 +1146,13 @@ const Settings = ({
       const result = await runWithStorageBarrier(async () => {
         try {
           await prepareSessionArchiveChange(next);
-          await config.set('sync', next);
+          // A sync click by itself is not an edit to the local config.
+          if (JSON.stringify(next) !== JSON.stringify(config.get('sync'))) await config.set('sync', next);
           // The config mutation re-arms the normal auto-sync debounce. This
           // explicit action already defines its direction (including Test/Pull),
           // so do not follow it with an implicit full sync.
           cancelPendingAutoSync();
-          const actionResult = await fn(next);
-          if (syncResultChangedLocal(actionResult)) await onStorageRestored?.();
-          return actionResult;
+          return await fn(next, { onStorageRestored });
         } finally {
           // Pull/imported OPFS writes and refresh-time config notifications can
           // re-arm the hook after the first cancellation. Directional manual

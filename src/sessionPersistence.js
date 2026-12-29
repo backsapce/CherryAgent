@@ -355,6 +355,12 @@ export function createSessionSaveCoordinator({
     beginBarrier,
     cancelScheduled,
     checkpoint: checkpointNow,
+    // A partial sync may already have replaced the on-disk baseline. Journal
+    // edits until a successful refresh cancels the stale pending snapshots.
+    deferUntilRefresh() {
+      deferredSave ||= { deferred: true };
+      return checkpointNow();
+    },
     flush,
     hasDeferredSave: () => deferredSave !== null,
     isSuspended: () => suspendDepth > 0,

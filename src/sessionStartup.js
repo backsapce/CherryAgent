@@ -38,6 +38,8 @@ export function startupFailure(error, stage, saved = [], journal = null) {
   };
   return {
     diagnostic,
+    // Keep the private local path out of the exported diagnostic.
+    ...(error?.code === 'EMPTY_SESSION_FILE' ? { emptySessionPath: error.path } : {}),
     titles: saved.map(({ title }) => typeof title === 'string' ? title : ''),
   };
 }
@@ -61,7 +63,7 @@ export async function loadStartupSessions() {
         console.warn('Ignoring invalid session recovery journal:', error);
       }
       stage = 'bodies';
-      const ids = recoveryBodyIds(journal);
+      const ids = recoveryBodyIds(journal, saved);
       const bodies = await cloudRecoveryBodies(journal);
       const unread = saved.map(({ id }) => id).filter((id) => ids.has(String(id)) && !bodies.has(id));
       await loadStoredSessionBodies(unread, bodies);

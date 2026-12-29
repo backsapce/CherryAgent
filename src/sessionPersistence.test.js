@@ -532,6 +532,29 @@ test('a deferred barrier checkpoints the newest generation but allows sync to ru
   assert.equal(clears, 1);
 });
 
+test('a failed refresh journals edits until the next successful reconciliation', async () => {
+  const events = [];
+  const coordinator = createSessionSaveCoordinator({
+    save: async (value) => events.push(['save', value]),
+    snapshot: structuredClone,
+    checkpoint: async (value, baseline) => events.push(['checkpoint', value, baseline]),
+    clearCheckpoint: async () => events.push(['clear']),
+  });
+  const release = await coordinator.beginBarrier();
+  coordinator.schedule('draft', 'old');
+  await coordinator.deferUntilRefresh();
+  release();
+  coordinator.schedule('more text', 'old');
+  assert.equal((await coordinator.flush()).deferred, true);
+  assert.deepEqual(events, [['checkpoint', 'draft', 'old'], ['checkpoint', 'more text', 'old']]);
+  const retry = await coordinator.beginBarrier();
+  coordinator.cancelScheduled();
+  coordinator.schedule('merged', 'new');
+  retry();
+  await coordinator.flush();
+  assert.deepEqual(events.slice(2), [['save', 'merged'], ['clear']]);
+});
+
 test('a flush during a storage operation only checkpoints and will not overwrite the pull', async () => {
   const attempts = [];
   const checkpoints = [];

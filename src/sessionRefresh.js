@@ -1,5 +1,3 @@
-import { mergeManualSessionTitle } from './models/sessionTitle.js';
-
 function timestampFromGeneratedId(id) {
   const value = parseInt(String(id || '').slice(0, 8), 36);
   const min = new Date('2000-01-01T00:00:00Z').getTime();
@@ -16,9 +14,10 @@ function sessionTimestamp(session) {
   return latest;
 }
 
-// Key-order-insensitive serialization: the three-way merge reassembles keys
-// from a Set, so plain JSON.stringify can report false differences between
-// identical data and trigger spurious persists/syncs.
+// Only an explicitly incomplete archive can need an older prefix restored.
+export const incompleteSessionViews = new WeakMap();
+
+// Deterministic tie breaker for metadata with identical edit times.
 function stableStringify(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
@@ -27,210 +26,42 @@ function stableStringify(value) {
   ).join(',')}}`;
 }
 
-function sessionDataChanged(left, right) {
+export function sessionDataChanged(left, right) {
   if (left === right) return false;
-  return stableStringify(left) !== stableStringify(right);
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return true;
+  // Compare immutable snapshots without serializing large transcripts or
+  // inline images. Reused parts of the history only need an identity check.
+  if (Array.isArray(left)) {
+    return !Array.isArray(right) || left.length !== right.length
+      || left.some((item, i) => sessionDataChanged(item, right[i]));
+  }
+  const keys = Object.keys(left);
+  return Array.isArray(right) || keys.length !== Object.keys(right).length
+    || keys.some((key) => !Object.hasOwn(right, key) || sessionDataChanged(left[key], right[key]));
 }
 
-const MISSING = Symbol('missing-session-value');
-const REMOTE_REPLY_CHECKPOINT_FIELDS = [
-  'content',
-  'thinking',
-  'toolCalls',
-  'transcript',
-  'usage',
-  'runStartedAt',
-  'runFinishedAt',
-  'remoteEventSequence',
-  'remoteReasoningParsers',
-];
-
-function isRecord(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function stableValueKey(value) {
-  if (value === MISSING) return '9:missing';
-  if (value === null) return '0:null';
-  if (Array.isArray(value)) return `5:[${value.map(stableValueKey).join(',')}]`;
-  if (isRecord(value)) {
-    return `6:{${Object.keys(value).sort().map(
-      (key) => `${JSON.stringify(key)}:${stableValueKey(value[key])}`
-    ).join(',')}}`;
-  }
-  return `${typeof value}:${JSON.stringify(value)}`;
-}
-
-function mergeValueThreeWay(baseline, local, remote, conflictPreference = null) {
-  if (local === MISSING) return baseline === MISSING ? remote : MISSING;
-  if (remote === MISSING) {
-    return sessionDataChanged(local, baseline) ? local : MISSING;
-  }
-  if (baseline !== MISSING && !sessionDataChanged(local, baseline)) return remote;
-  if (baseline !== MISSING && !sessionDataChanged(remote, baseline)) return local;
-  if (!isRecord(local) || !isRecord(remote)) {
-    // Both sides changed the same scalar. Honor the session that records the
-    // later edit (threaded in by mergeSessionThreeWay) instead of an
-    // arbitrary stable-key comparison, so the newest title/profile wins.
-    if (conflictPreference === 'local') return local;
-    if (conflictPreference === 'remote') return remote;
-    return stableValueKey(local) >= stableValueKey(remote) ? local : remote;
-  }
-
-  const baseRecord = isRecord(baseline) ? baseline : {};
-  const merged = {};
-  const keys = new Set([
-    ...Object.keys(baseRecord),
-    ...Object.keys(local),
-    ...Object.keys(remote),
-  ]);
-  for (const key of keys) {
-    const value = mergeValueThreeWay(
-      Object.prototype.hasOwnProperty.call(baseRecord, key) ? baseRecord[key] : MISSING,
-      Object.prototype.hasOwnProperty.call(local, key) ? local[key] : MISSING,
-      Object.prototype.hasOwnProperty.call(remote, key) ? remote[key] : MISSING,
-      conflictPreference
-    );
-    if (value !== MISSING) {
-      // Assignment to the magic `__proto__` setter would change the merged
-      // object's prototype instead of preserving user data as an own field.
-      Object.defineProperty(merged, key, {
-        configurable: true,
-        enumerable: true,
-        value,
-        writable: true,
-      });
+// Compare versions of one conversation. A server cursor only orders
+// snapshots of the same run. Device clocks may disagree after reconnecting.
+export function compareSessionVersions(left, right) {
+  const a = left?.remoteRun;
+  const b = right?.remoteRun;
+  if (a?.id && a.id === b?.id) {
+    const progress = (Number(a.sequence) || 0) - (Number(b.sequence) || 0);
+    if (progress) return progress;
+    if (a.replyId === b.replyId) {
+      const finished = (run) => ['idle', 'completed', 'error', 'aborted', 'interrupted'].includes(run.status);
+      if (finished(a) !== finished(b)) return finished(a) ? 1 : -1;
     }
   }
-  return merged;
-}
-
-function remoteReplySequence(message) {
-  const sequence = Number(message?.remoteEventSequence);
-  return Number.isFinite(sequence) && sequence > 0 ? Math.floor(sequence) : 0;
-}
-
-function remoteReplyCheckpoint(message) {
-  const checkpoint = {};
-  for (const field of REMOTE_REPLY_CHECKPOINT_FIELDS) {
-    if (!Object.prototype.hasOwnProperty.call(message || {}, field)) continue;
-    Object.defineProperty(checkpoint, field, {
-      configurable: true,
-      enumerable: true,
-      value: message[field],
-      writable: true,
-    });
+  const lastLeft = left?.messages?.at(-1);
+  const lastRight = right?.messages?.at(-1);
+  if (lastLeft?.id && lastLeft.id === lastRight?.id) {
+    const progress = (Number(lastLeft.remoteEventSequence) || 0) - (Number(lastRight.remoteEventSequence) || 0);
+    if (progress) return progress;
   }
-  return checkpoint;
-}
-
-function newerRemoteReplyCheckpoint(...messages) {
-  const candidates = messages
-    .filter(isRecord)
-    .map((message) => ({
-      message,
-      sequence: remoteReplySequence(message),
-      stableKey: stableValueKey(remoteReplyCheckpoint(message)),
-    }))
-    .filter((candidate) => candidate.sequence > 0);
-  if (candidates.length === 0) return null;
-  candidates.sort((left, right) => (
-    left.sequence - right.sequence
-    || (left.stableKey < right.stableKey ? -1 : left.stableKey > right.stableKey ? 1 : 0)
-  ));
-  return candidates.at(-1).message;
-}
-
-function mergeMessageThreeWay(baseline, local, remote) {
-  const merged = mergeValueThreeWay(baseline, local, remote);
-  if (!isRecord(merged)) return merged;
-  const checkpointSource = newerRemoteReplyCheckpoint(baseline, local, remote);
-  if (!checkpointSource) return merged;
-
-  // The cursor is a causal boundary for every rendered/reducer field. Merging
-  // those fields independently can pair seq=12 with seq=10 text and cause the
-  // next replay to skip the missing events permanently. Overlay the complete
-  // checkpoint from one source while retaining normally merged message
-  // metadata such as reactions or attachments.
-  for (const field of REMOTE_REPLY_CHECKPOINT_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(checkpointSource, field)) {
-      Object.defineProperty(merged, field, {
-        configurable: true,
-        enumerable: true,
-        value: checkpointSource[field],
-        writable: true,
-      });
-    } else {
-      delete merged[field];
-    }
-  }
-  return merged;
-}
-
-function keyedMessages(messages) {
-  const byKey = new Map();
-  const keys = [];
-  const anonymousCounts = new Map();
-  for (const message of messages || []) {
-    let key;
-    if (message?.id != null) {
-      key = `id:${String(message.id)}`;
-    } else {
-      const value = JSON.stringify(message);
-      const occurrence = anonymousCounts.get(value) || 0;
-      anonymousCounts.set(value, occurrence + 1);
-      key = `value:${value}:${occurrence}`;
-    }
-    byKey.set(key, message);
-    keys.push(key);
-  }
-  return { byKey, keys };
-}
-
-function mergeMessages(baselineMessages, localMessages, remoteMessages) {
-  const baseline = keyedMessages(baselineMessages);
-  const local = keyedMessages(localMessages);
-  const remote = keyedMessages(remoteMessages);
-  const resolved = new Map();
-  const allKeys = new Set([...baseline.keys, ...remote.keys, ...local.keys]);
-  for (const key of allKeys) {
-    const value = mergeMessageThreeWay(
-      baseline.byKey.has(key) ? baseline.byKey.get(key) : MISSING,
-      local.byKey.has(key) ? local.byKey.get(key) : MISSING,
-      remote.byKey.has(key) ? remote.byKey.get(key) : MISSING
-    );
-    if (value !== MISSING) resolved.set(key, value);
-  }
-
-  // A pull can fill a previously missing archive chunk in the middle of the
-  // known conversation. Keep that recovered history before its next anchor.
-  const insertions = new Map();
-  const inserted = new Set();
-  let anchor = null;
-  for (let index = remote.keys.length - 1; index >= 0; index -= 1) {
-    const key = remote.keys[index];
-    if (baseline.byKey.has(key)) anchor = key;
-    else if (anchor !== null && resolved.has(key) && !inserted.has(key)) {
-      if (!insertions.has(anchor)) insertions.set(anchor, []);
-      insertions.get(anchor).push(key);
-      inserted.add(key);
-    }
-  }
-  const appendOrder = [...new Set([...remote.keys, ...local.keys])]
-    .filter((key) => !baseline.byKey.has(key) && !inserted.has(key) && resolved.has(key));
-  appendOrder.sort((left, right) => {
-    const leftTime = timestampFromGeneratedId(resolved.get(left)?.id);
-    const rightTime = timestampFromGeneratedId(resolved.get(right)?.id);
-    if (leftTime && rightTime && leftTime !== rightTime) return leftTime - rightTime;
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
-  return [
-    ...baseline.keys.flatMap((key) => [
-      ...(insertions.get(key)?.reverse() || []),
-      ...(resolved.has(key) ? [key] : []),
-    ]),
-    ...appendOrder,
-  ].map((key) => resolved.get(key));
+  const editedAt = (session) => Math.max(sessionTimestamp(session), Number(session?.manualTitleAtMs) || 0,
+    Number(session?.autoTitleGeneratedAtMs) || 0);
+  return editedAt(left) - editedAt(right);
 }
 
 export function sessionMetadataOnly(session) {
@@ -239,27 +70,48 @@ export function sessionMetadataOnly(session) {
   return metadata;
 }
 
-function mergeSessionThreeWay(baseline, local, remote, bodyChanged) {
-  const conflictPreference = (() => {
-    const localAt = sessionTimestamp(local);
-    const remoteAt = sessionTimestamp(remote);
-    if (!localAt || !remoteAt || localAt === remoteAt) return null;
-    return localAt > remoteAt ? 'local' : 'remote';
-  })();
-  const merged = mergeValueThreeWay(
-    sessionMetadataOnly(baseline),
-    sessionMetadataOnly(local),
-    sessionMetadataOnly(remote),
-    conflictPreference
-  );
-  const metadata = mergeManualSessionTitle(merged, local, remote);
-  // Missing bodies are unknown, not empty. Never synthesize message deletions
-  // from a metadata-only local or remote record.
-  if (!bodyChanged) return Array.isArray(remote.messages) ? { ...metadata, messages: remote.messages } : metadata;
-  const messages = Array.isArray(remote.messages)
-    ? mergeMessages(baseline.messages || [], local.messages, remote.messages)
-    : local.messages;
-  return { ...metadata, messages };
+// A deferred save can have been made while an earlier archive chunk
+// was missing. If the exact old tail is still present, restore its missing
+// prefix. This is a completed read, not a second edit to the conversation.
+function recoverMissingPrefix(baseline, current, saved) {
+  const original = baseline?.messages;
+  if (!incompleteSessionViews.has(original) || !original?.length
+    || saved.messages.length <= original.length || current.messages.length <= original.length) return;
+  const count = saved.messages.length - original.length;
+  if (sessionDataChanged(original, saved.messages.slice(count))
+    || sessionDataChanged(original, current.messages.slice(0, original.length))) return;
+  return { ...current, messages: [...saved.messages.slice(0, count), ...current.messages] };
+}
+
+// The index alone can settle a stale recovery journal when another device
+// already advanced the same conversation. There is no need to download a
+// cloud-only transcript to discard a strictly older checkpoint.
+function savedVersionWins(saved, current, baseline) {
+  if (!saved || !current) return false;
+  const metadata = sessionMetadataOnly(saved);
+  if (baseline && !sessionDataChanged(metadata, sessionMetadataOnly(baseline))) return false;
+  return compareSessionVersions(metadata, sessionMetadataOnly(current)) > 0;
+}
+
+function selectSession(baseline, current, saved, bodyChanged) {
+  const order = compareSessionVersions(current, saved);
+  const storedBodyChanged = Array.isArray(saved.messages) && sessionDataChanged(saved.messages, baseline?.messages);
+  const storedMetadataChanged = !baseline || sessionDataChanged(sessionMetadataOnly(saved), sessionMetadataOnly(baseline));
+  if (!storedBodyChanged && !storedMetadataChanged) {
+    if (order < 0 && current.remoteRun?.id && current.remoteRun.id === saved.remoteRun?.id) return saved;
+    return bodyChanged || !saved.messages ? current : { ...current, messages: saved.messages };
+  }
+  if (storedBodyChanged && bodyChanged) {
+    const complete = recoverMissingPrefix(baseline, current, saved);
+    if (complete) return complete;
+  }
+  const localWins = order > 0 || (!order && stableStringify(sessionMetadataOnly(current))
+    > stableStringify(sessionMetadataOnly(saved)));
+  if (!localWins && (!bodyChanged || saved.messages)) return saved;
+  // A lazily unloaded body is unknown. A metadata edit must never turn it
+  // into an empty history or write an unchanged stale body back over a pull.
+  if (!bodyChanged) return saved.messages ? { ...current, messages: saved.messages } : sessionMetadataOnly(current);
+  return localWins ? current : { ...saved, messages: current.messages };
 }
 
 function sessionsById(sessions) {
@@ -365,8 +217,8 @@ export function reconcileStoredSessions(savedSessions, currentSessions, persiste
       sessionMetadataOnly(current), sessionMetadataOnly(persisted)
     )) {
       const saved = savedById.get(id);
-      if (persisted && saved) {
-        savedById.set(id, mergeSessionThreeWay(persisted, current, saved, bodyChanged));
+      if (saved) {
+        savedById.set(id, selectSession(persisted, current, saved, bodyChanged));
       } else if (!Array.isArray(current.messages) && Array.isArray(persisted?.messages)) {
         // A real metadata edit can survive a whole-session deletion. Retain
         // the last known body if it was only evicted locally.
@@ -386,14 +238,16 @@ export function reconcileStoredSessions(savedSessions, currentSessions, persiste
 }
 
 // A checkpoint taken during sync can contain every open conversation. Only
-// actual message edits need a durable body for the three-way merge. Leave
+// actual message edits need a durable body for version selection. Leave
 // unchanged bodies lazy, especially when their cloud versions have advanced.
-export function recoveryBodyIds(journal) {
+export function recoveryBodyIds(journal, stored) {
   const baseline = sessionsById(journal?.baseline);
+  const saved = sessionsById(stored);
   const ids = new Set();
-  for (const { id, messages } of journal?.sessions || []) {
-    const key = String(id);
-    if (Array.isArray(messages) && sessionDataChanged(messages, baseline.get(key)?.messages)) {
+  for (const current of journal?.sessions || []) {
+    const key = String(current.id);
+    if (savedVersionWins(saved.get(key), current, baseline.get(key))) continue;
+    if (Array.isArray(current.messages) && sessionDataChanged(current.messages, baseline.get(key)?.messages)) {
       ids.add(key);
     }
   }
@@ -405,7 +259,7 @@ export function recoveryBodyIds(journal) {
  * that was durably created after the journal's baseline was captured. Session
  * IDs are globally generated, so a matching durable ID represents the same
  * session. Its newer/equal durable timestamp wins; a genuinely newer journal
- * still participates in the normal three-way reconciliation.
+ * still participates in normal version selection.
  */
 export function reconcileSessionRecoveryJournal(savedSessions, journal) {
   const savedById = sessionsById(savedSessions);
@@ -417,9 +271,10 @@ export function reconcileSessionRecoveryJournal(savedSessions, journal) {
     if (
       !baselineById.has(id)
       && saved
-      && sessionTimestamp(saved) >= sessionTimestamp(session)
+      && compareSessionVersions(saved, session) >= 0
     ) continue;
-    recoverableSessions.push(session);
+    recoverableSessions.push(!saved?.messages && savedVersionWins(saved, session, baselineById.get(id))
+      ? saved : session);
   }
   return reconcileStoredSessions(
     savedSessions,
