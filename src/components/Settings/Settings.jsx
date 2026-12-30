@@ -57,6 +57,7 @@ import {
   subscribeUpdateStatus,
 } from '../../utils/updateCheck';
 import { manifestModeChangeLocked } from './syncDestination';
+import { CLEANUP_RETENTION_DAYS, normalizeCleanupRetentionDays } from '../../sync/syncCleanup';
 import './Settings.css';
 import UsageTab from './UsageTab';
 
@@ -325,6 +326,7 @@ const Settings = ({
     forcePathStyle: false,
     bucketEndpoint: false,
     sessionArchive: { enabled: false, days: 15 },
+    cleanupRetentionDays: normalizeCleanupRetentionDays(),
     autoOnStart: false,
     autoIntervalMinutes: '',
     maxConcurrentRequests: '4',
@@ -602,6 +604,7 @@ const Settings = ({
       ),
       bucketEndpoint: Boolean(savedSync.bucketEndpoint),
       sessionArchive: normalizeSessionArchive(savedSync.sessionArchive),
+      cleanupRetentionDays: normalizeCleanupRetentionDays(savedSync.cleanupRetentionDays),
       autoOnStart: Boolean(savedSync.autoOnStart),
       autoIntervalMinutes: savedSync.autoIntervalMinutes != null ? String(savedSync.autoIntervalMinutes) : '',
       maxConcurrentRequests: savedSync.maxConcurrentRequests != null ? String(savedSync.maxConcurrentRequests) : '4',
@@ -1053,6 +1056,7 @@ const Settings = ({
         enabled: archiveEnabled,
         days: archiveDaysValid ? archiveDays : normalizeSessionArchive(saved.sessionArchive).days,
       },
+      cleanupRetentionDays: normalizeCleanupRetentionDays(syncForm.cleanupRetentionDays),
       autoOnStart: Boolean(syncForm.autoOnStart),
       autoIntervalMinutes: intervalText && Number.isFinite(interval) && interval >= 0 ? Math.floor(interval) : null,
       maxConcurrentRequests: concurrencyText && Number.isFinite(concurrency) && concurrency >= 1
@@ -2436,6 +2440,19 @@ const Settings = ({
                     <p className="settings-error" role="alert">{t('syncSettings.sessionArchiveDaysInvalid')}</p>
                   )}
                   <p className="settings-hint">{t('syncSettings.sessionArchiveHint')}</p>
+                  <label>{t('syncSettings.cleanupRetentionDays')}</label>
+                  <Select
+                    ariaLabel={t('syncSettings.cleanupRetentionDays')}
+                    value={syncForm.cleanupRetentionDays}
+                    onChange={(days) => setSyncForm((f) => ({ ...f, cleanupRetentionDays: days }))}
+                  >
+                    {CLEANUP_RETENTION_DAYS.map((days) => (
+                      <option key={days} value={days}>
+                        {days === 0 ? t('syncSettings.cleanupOff') : t('syncSettings.cleanupDays', { days })}
+                      </option>
+                    ))}
+                  </Select>
+                  <p className="settings-hint">{t('syncSettings.cleanupHint')}</p>
                 </details>
               )}
 

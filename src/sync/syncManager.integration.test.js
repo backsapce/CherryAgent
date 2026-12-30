@@ -4374,3 +4374,56 @@ test('an OSS directory deletion also masks previously cloud-only session chunks'
     assert.equal(store.count('putJson'), 0);
   } finally { restore(); }
 });
+
+for (const destination of [SYNC_CONFIG, OSS_SYNC_CONFIG]) {
+  test(`${destination.providerPreset} cleanup retains active snapshots, merge bases and recent history`, async () => {
+    useMemoryOpfs();
+    const backend = new MemoryBackend();
+    const restore = installBackend(backend);
+    const disabled = { ...destination, cleanupRetentionDays: 0 };
+    const path = 'sessions/retention.json';
+    const yjs = (digit) => objectKey(destination, __syncInternals.yjsPath(path, digit.repeat(64)));
+    const old = yjs('a');
+    const recent = yjs('b');
+    const missingDate = yjs('c');
+    const raw = objectKey(destination, `objects/by-hash/dd/${'d'.repeat(64)}`);
+    const prefix = objectKey(destination, 'yjs/by-hash') + '/';
+    const uploadedAt = Date.now();
+    const list = backend.list.bind(backend);
+    backend.list = async (...args) => (await list(...args)).map((item) => ({
+      ...item,
+      lastModified: item.key === missingDate ? null
+        : new Date(uploadedAt - (item.key === recent ? 14 : 40) * 86400000),
+    }));
+    try {
+      for (const key of [old, recent, missingDate, raw]) await backend.putBytes(key, 'data');
+      for (const content of ['one', 'two']) {
+        await writePathText(path, JSON.stringify([{ role: 'user', content }]), { internal: true });
+        await syncNow(disabled);
+      }
+      assert.equal(backend.count('list', prefix), 0);
+      const manifestKey = [...backend.objects.keys()].find((key) => (
+        key.includes('/manifests/') || key.endsWith('/manifest.v3.json')
+      ));
+      const { yjsKey, baseYjsKey } = backend.json(manifestKey).files[path];
+      assert.ok(yjsKey && baseYjsKey && yjsKey !== baseYjsKey);
+      const result = await syncNow(destination);
+      assert.equal(result.pushed.cleaned, 1);
+      assert.equal(backend.objects.has(old), false);
+      for (const key of [recent, missingDate, raw, baseYjsKey, yjsKey]) assert.ok(backend.objects.has(key));
+      backend.resetRequests();
+      await syncNow(destination);
+      assert.equal(backend.count('list', prefix), 0);
+      if (destination === SYNC_CONFIG) {
+        const manifest = backend.json(manifestKey);
+        manifest.snapshotCleanup.until = Date.now() - 1000;
+        backend.setJson(manifestKey, manifest);
+      }
+      await syncNow({ ...destination, cleanupRetentionDays: 7 });
+      assert.equal(backend.objects.has(recent), false);
+      assert.ok(backend.objects.has(baseYjsKey));
+    } finally {
+      restore();
+    }
+  });
+}

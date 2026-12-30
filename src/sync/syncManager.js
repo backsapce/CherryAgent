@@ -1,4 +1,8 @@
 import config from '../config/config.js';
+import {
+  announceCleanup, assertNoCleanupOverlap, checkCleanupNotices, cleanSnapshots,
+  normalizeCleanupRetentionDays, snapshotHashes, SWEEP_WINDOW,
+} from './syncCleanup.js';
 import { compareSessionVersions, sessionDataChanged } from '../sessionRefresh.js';
 import { isDefaultAgentIdentity } from '../agents/agents.js';
 import { cloudSessionId, normalizeSessionArchive, notifyCloudFilesChanged, sessionArchivePolicy } from './sessionCloud.js';
@@ -4853,6 +4857,16 @@ async function pushInternal(syncConfig, runtime) {
     await saveState(stateBeforePush, syncConfig);
   }
   if (manifestDirty) {
+    if (remote.mode === 'sharded') {
+      await checkCleanupNotices(backend, `${objectKey(syncConfig, 'maintenance/yjs')}/`,
+        referencedRemotePayloadKeys(manifest), runtime.startedAt);
+    } else if (manifest.snapshotCleanup) {
+      if (manifest.snapshotCleanup.until >= runtime.startedAt) {
+        assertNoCleanupOverlap(manifest.snapshotCleanup, snapshotHashes(referencedRemotePayloadKeys(manifest)));
+      } else {
+        delete manifest.snapshotCleanup;
+      }
+    }
     await saveRemoteManifest(backend, syncConfig, manifest, remote, state);
     if (remote.mode !== 'sharded') cacheRemoteManifest(state, manifest, remote.etag);
     if (state.pendingModeConfirmation) {
@@ -4890,6 +4904,78 @@ async function pushInternal(syncConfig, runtime) {
   runtime.local = local;
   stats.uploaded = uploadedPayloadKeys.size;
   return stats;
+}
+
+// Use exactly the manifest set that just committed. A missing, extra or
+// changed shard invalidates the whole sweep, even if it looks dominated.
+async function cleanupHistory(syncConfig, runtime, stats) {
+  const { backend, state, remote } = runtime;
+  const days = normalizeCleanupRetentionDays(syncConfig.cleanupRetentionDays);
+  if (!days || !state.authorityMarkerVerified || state.pendingModeConfirmation
+    || !remote.exists || !Object.keys(remote.manifest.files).length) return;
+  const sharded = remote.mode === 'sharded';
+  const shards = state.manifestShards;
+  if (sharded ? !state.shardedManifestEstablished || !Object.keys(shards).length : !remote.etag) return;
+  const last = state.snapshotCleanup;
+  if (last?.days === days && last.next > Date.now() && last.next <= Date.now() + 86_400_000) return;
+  const protectedKeys = new Set();
+  const protect = (manifest) => {
+    for (const entry of Object.values(manifest.files)) {
+      for (const ref of [entry, ...(entry.structuredCandidates || [])]) {
+        if (ref.yjsKey) protectedKeys.add(ref.yjsKey);
+        if (ref.baseYjsKey) protectedKeys.add(ref.baseYjsKey);
+      }
+    }
+  };
+  protect(remote.manifest);
+  // The merged manifest alone can omit conflicting, legacy and dominated
+  // snapshots. Also protect local cloud-only sessions and the scrub journal.
+  for (const { manifest } of Object.values(shards)) {
+    protect(manifest);
+  }
+  for (const entry of Object.values(state.files)) {
+    if (entry.yjsKey) protectedKeys.add(entry.yjsKey);
+    if (entry.cloud?.yjsKey) protectedKeys.add(entry.cloud.yjsKey);
+  }
+  for (const key of Object.keys(state.pendingSensitiveDeletes)) protectedKeys.add(key);
+  const unchanged = async () => {
+    if (sharded) {
+      const items = await backend.list(`${objectKey(syncConfig, MANIFEST_SHARD_DIR)}/`, {
+        maxObjects: MAX_LISTED_MANIFEST_SHARDS + 1,
+      });
+      return items.length === Object.keys(shards).length && items.every(({ key, etag }) => (
+        etag && shards[key]?.etag === etag
+      ));
+    }
+    const result = await backend.getJsonWithMetadata(objectKey(syncConfig, MANIFEST_FILE), null, {
+      ifNoneMatch: remote.etag, maxBytes: MAX_MANIFEST_OBJECT_BYTES,
+    });
+    return result.notModified === true;
+  };
+  // Conditional destinations can fence writers with the manifest CAS itself.
+  // A writer using an older ETag must re-read the notice before committing.
+  const announceConditional = async (items) => {
+    const now = Date.now();
+    if (remote.manifest.snapshotCleanup?.until > now) return () => false;
+    const snapshotCleanup = { until: now + SWEEP_WINDOW, hashes: items.map(({ key }) => key.slice(-68, -4)) };
+    const updated = { ...remote.manifest, snapshotCleanup, revision: randomId() };
+    assertManifestCommitSize(updated);
+    const result = await backend.putJson(objectKey(syncConfig, MANIFEST_FILE), updated, { ifMatch: remote.etag });
+    remote.etag = result?.etag;
+    remote.manifest = updated;
+    cacheRemoteManifest(state, updated, remote.etag);
+    return () => Boolean(remote.etag) && Date.now() < snapshotCleanup.until;
+  };
+  stats.cleaned += await cleanSnapshots({
+    backend, state, days, protectedKeys, unchanged,
+    announce: sharded ? (items) => announceCleanup(
+      backend, `${objectKey(syncConfig, 'maintenance/yjs')}/`, randomShardAttemptId(), items
+    ) : announceConditional,
+    prefix: `${objectKey(syncConfig, 'yjs/by-hash')}/`,
+    remove: (items) => mapWithConcurrency(items, ({ key, etag }) => (
+      backend.delete(key, { ifMatch: etag })
+    ), maxConcurrentRequests(syncConfig)),
+  });
 }
 
 function getSyncConfig() {
@@ -5107,7 +5193,7 @@ async function runStorageSync(syncConfig, { pull, push, onStorageRestored }) {
   syncConfig = assertSyncConfigured(syncConfig);
   return runExclusive(async () => {
     const phases = [];
-    const shared = { phases, payloadUploads: new Map(), uploadedPayloadKeys: new Set(), payloadReadCache: new Map() };
+    const shared = { phases, startedAt: Date.now(), payloadUploads: new Map(), uploadedPayloadKeys: new Set(), payloadReadCache: new Map() };
     const attempt = async () => {
       const runtime = { ...shared };
       const pulled = await pullInternal(syncConfig, runtime, !pull);
@@ -5120,6 +5206,17 @@ async function runStorageSync(syncConfig, { pull, push, onStorageRestored }) {
         await saveState(runtime.state, syncConfig);
       }
       await archiveCommittedSessions(syncConfig, runtime, pushed || pulled);
+      if (pushed && !statsChangedLocal(pulled)) {
+        const last = runtime.state.snapshotCleanup;
+        try {
+          await cleanupHistory(syncConfig, runtime, pushed);
+        } catch (error) {
+          // Maintenance failures (including LIST permissions and precondition
+          // failures) must never retry or invalidate a committed transfer.
+          console.warn('Skipped Yjs history cleanup:', error);
+        }
+        if (last !== runtime.state.snapshotCleanup) await saveState(runtime.state, syncConfig);
+      }
       return pull && push ? { pulled, pushed } : pushed || pulled;
     };
     let result;

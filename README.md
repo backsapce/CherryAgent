@@ -367,6 +367,21 @@ edit times and file modification times. Keep device clocks in sync. Edits
 unique to the older version are lost. Separate conversations and files are
 preserved. Existing conflict backups remain available.
 
+**Settings → Sync → Advanced settings → Yjs history retention** defaults to
+30 days. Choose 7, 14, 30, 60 or 90 days, or Off (`sync.cleanupRetentionDays`
+set to 0). The age is measured from the object's last modification. A successful
+push or two-way sync checks periodically for unreferenced `yjs/by-hash/`
+snapshots. Referenced sessions, merge baselines, concurrent versions and ordinary
+files are preserved regardless of age. Checks normally run daily per device.
+A backlog drains in batches of up to 256 on subsequent syncs. The app must be
+running and syncing, with permission to list, read, write and delete objects.
+
+Update and sync all clients before relying on cleanup. A long-offline client
+or a delayed write from older software can still refer to retired snapshots.
+New clients check deletion notices before publishing changes. Sharded storage
+uses `maintenance/yjs/` under the sync prefix. Keep a separate backup if you
+need older versions. Automatic cleanup does not make recovery copies.
+
 **Settings → Sync → Advanced settings → Archive sessions in the cloud** is optional.
 It uses your configured sync destination. After a successful sync, the browser
 keeps the most recent 15 days of sessions by creation time by default. Set the
